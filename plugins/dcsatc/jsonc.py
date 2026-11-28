@@ -102,3 +102,21 @@ def set_value(text: str, path: tuple, value) -> str:
     result = text[:start] + new + text[end:]
     loads(result)   # still valid
     return result
+
+
+def add_value(text: str, key: str, value) -> str:
+    """Add a new top-level key after the last one (keeps everything else as it is)."""
+    _, spans = parse(text)
+    tops = [(spans[k][1], k) for k in spans if len(k) == 1]
+    if not tops:
+        raise ValueError("config has no settings")
+    end = max(tops)[0]
+    eol = text.find('\n', end)
+    eol = len(text) if eol == -1 else eol
+    line_rest = text[end:eol]
+    if line_rest.strip() and not line_rest.strip().startswith('//'):
+        eol = end   # something else on the line (e.g. the closing brace): insert right after the value
+    new = (text[:end] + "," + text[end:eol] + "\n  " + json.dumps(key) + ": " +
+           json.dumps(value, ensure_ascii=False) + text[eol:])
+    loads(new)
+    return new

@@ -118,7 +118,8 @@ async def setting_autocomplete(interaction: discord.Interaction, current: str) -
         with open(os.path.join(app, 'config.jsonc'), encoding='utf-8-sig') as f:
             data = jsonc.loads(f.read())
         cur = (current or '').lower()
-        hits = [p for p in _setting_paths(data) if cur in p.lower() or cur in HELP.get(p.split('.')[0], '').lower()]
+        paths = _setting_paths(data) + [k for k in HELP if k not in data]
+        hits = [p for p in paths if cur in p.lower() or cur in HELP.get(p.split('.')[0], '').lower()]
         return [app_commands.Choice(name=p[:100], value=p) for p in hits[:25]]
     except Exception:
         return []
@@ -508,6 +509,18 @@ class DCSATC(Plugin[DCSATCEventListener]):
             with open(path, encoding='utf-8-sig') as f:
                 text = f.read()
             data = jsonc.loads(text)
+            if not sub and top not in data and top in HELP:
+                # a known setting the file doesn't have yet (DCS-ATC uses its default): add it
+                try:
+                    new = json.loads(value)
+                except ValueError:
+                    new = value
+                shutil.copy2(path, path + '.dcssb-bak')
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(jsonc.add_value(text, top, new))
+                msg = f"{setting} added: {_show(new, setting)}."
+                return msg + " " + (await self._restart_app(server) if restart else
+                                    "DCS-ATC uses it after its next start (/dcsatc restart).")
             if top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
                 return f"There is no setting {setting}. Pick one from the list."
             old = data[top][sub] if sub else data[top]
