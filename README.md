@@ -9,7 +9,7 @@ Discord commands for DCS-ATC on a DCSServerBot server (role DCS Admin):
 | `/dcsatc update [version]` | Downloads the release from Iceman1991/DCS-ATC-Release (small update if possible, like the app's own updater) and runs its setup silently |
 | `/dcsatc install [version]` | Same for a new install (server task, this server's Saved Games) |
 | `/dcsatc uninstall` | Runs DCS-ATC's uninstaller silently |
-| `/dcsatc settings [setting]` | Shows DCS-ATC's config.jsonc (API keys masked), or one setting with an English explanation |
+| `/dcsatc config [setting]` | Shows DCS-ATC's config.jsonc (API keys masked), or one setting with an English explanation |
 | `/dcsatc set setting value [restart]` | Changes one setting in config.jsonc, comments kept, backup `config.jsonc.dcssb-bak`; restarts DCS-ATC so it uses it. API keys can't be set from Discord. |
 | `/dcsatc restart` | Restarts DCS-ATC in the running mission |
 

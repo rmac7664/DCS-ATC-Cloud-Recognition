@@ -83,14 +83,17 @@ def _app_running() -> bool:
 
 
 def _start_app(app: str) -> None:
-    """Start DcsAtc.exe --auto like the DCS hook does, detached from the bot."""
-    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    args = dict(cwd=app, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    """Start DcsAtc.exe --auto the way the DCS hook does (start "DCS-ATC" /min ...): own console, minimized."""
+    exe = os.path.join(app, 'DcsAtc.exe')
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 7   # SW_SHOWMINNOACTIVE
+    flags = subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP
     try:
-        subprocess.Popen([os.path.join(app, 'DcsAtc.exe'), '--auto'],
-                         creationflags=flags | 0x01000000, **args)   # CREATE_BREAKAWAY_FROM_JOB
+        subprocess.Popen([exe, '--auto'], cwd=app, startupinfo=si, close_fds=True,
+                         creationflags=flags | 0x01000000)   # CREATE_BREAKAWAY_FROM_JOB: survives a bot restart
     except OSError:
-        subprocess.Popen([os.path.join(app, 'DcsAtc.exe'), '--auto'], creationflags=flags, **args)
+        subprocess.Popen([exe, '--auto'], cwd=app, startupinfo=si, close_fds=True, creationflags=flags)
 
 
 def _setting_paths(data: dict) -> list[str]:
@@ -403,7 +406,7 @@ class DCSATC(Plugin):
         text = "DCS-ATC is on. It starts with every mission."
         if server.status in [Status.RUNNING, Status.PAUSED] and not _app_running():
             await asyncio.to_thread(_start_app, self.app_dir())
-            await asyncio.sleep(5)
+            await asyncio.sleep(10)
             text += " Started it in the current mission." if _app_running() \
                 else " It didn't start in the current mission: /mission restart starts it."
         # noinspection PyUnresolvedReferences
@@ -442,11 +445,11 @@ class DCSATC(Plugin):
             return "DCS-ATC is switched off; the change applies when you switch it on."
         await asyncio.to_thread(_kill_app)
         await asyncio.to_thread(_start_app, self.app_dir())
-        await asyncio.sleep(5)
+        await asyncio.sleep(10)
         return "DCS-ATC restarted with it." if _app_running() \
             else "DCS-ATC didn't start again: /mission restart starts it."
 
-    @dcsatc.command(name="settings", description="Show DCS-ATC's settings (or one of them)")
+    @dcsatc.command(name="config", description="Show DCS-ATC's settings (or one of them)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     @app_commands.autocomplete(setting=setting_autocomplete)
@@ -482,7 +485,7 @@ class DCSATC(Plugin):
             cur += line + "\n"
         chunks.append(cur)
         # noinspection PyUnresolvedReferences
-        await interaction.response.send_message(f"**DCS-ATC settings on {server.name}** (details: /dcsatc settings "
+        await interaction.response.send_message(f"**DCS-ATC settings on {server.name}** (details: /dcsatc config "
                                                 f"setting:<name>)\n```\n{chunks[0]}```", ephemeral=ephemeral)
         for chunk in chunks[1:]:
             await interaction.followup.send(f"```\n{chunk}```", ephemeral=ephemeral)
