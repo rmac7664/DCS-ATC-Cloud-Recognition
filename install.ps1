@@ -9,7 +9,7 @@ if (-not $main) { throw 'DCSServerBot not found (config\main.yaml next to plugin
 $bot = $main.Directory.Parent.FullName
 $dir = Join-Path $bot 'plugins\dcsatc'
 New-Item -ItemType Directory -Force $dir | Out-Null
-foreach ($f in '__init__.py', 'version.py', 'commands.py') {
+foreach ($f in '__init__.py', 'version.py', 'commands.py', 'jsonc.py', 'settings_help.py') {
     Invoke-WebRequest "$raw/$f" -OutFile (Join-Path $dir $f) -UseBasicParsing
 }
 Write-Host "Plugin files: $dir"

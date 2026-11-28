@@ -23,6 +23,9 @@ from core import Plugin, Group, utils, Server, Status, command, MizFile
 from discord import app_commands
 from services.bot import DCSServerBot
 
+from . import jsonc
+from .settings_help import HELP, SECRET
+
 REPO_API = "https://api.github.com/repos/Iceman1991/DCS-ATC-Release/releases"
 ASSET_PREFIX = "https://github.com/Iceman1991/DCS-ATC-Release/releases/download/"
 FULL_ZIP, SMALL_ZIP, MANIFEST = "DCS-ATC.zip", "DCS-ATC-Update.zip", "manifest.json"
@@ -77,6 +80,44 @@ def _kill_app() -> int:
 
 def _app_running() -> bool:
     return any((p.info['name'] or '').lower() == 'dcsatc.exe' for p in psutil.process_iter(['name']))
+
+
+def _start_app(app: str) -> None:
+    """Start DcsAtc.exe --auto like the DCS hook does, detached from the bot."""
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    args = dict(cwd=app, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    try:
+        subprocess.Popen([os.path.join(app, 'DcsAtc.exe'), '--auto'],
+                         creationflags=flags | 0x01000000, **args)   # CREATE_BREAKAWAY_FROM_JOB
+    except OSError:
+        subprocess.Popen([os.path.join(app, 'DcsAtc.exe'), '--auto'], creationflags=flags, **args)
+
+
+def _setting_paths(data: dict) -> list[str]:
+    paths = []
+    for k, v in data.items():
+        paths.append(k)
+        if isinstance(v, dict):
+            paths += [f"{k}.{c}" for c, cv in v.items() if not isinstance(cv, (dict, list))]
+    return paths
+
+
+def _show(value, key: str) -> str:
+    if key.split('.')[0] in SECRET:
+        return '"(set)"' if value else '""'
+    return json.dumps(value, ensure_ascii=False)
+
+
+async def setting_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    try:
+        app = DCSATC.app_dir()
+        with open(os.path.join(app, 'config.jsonc'), encoding='utf-8-sig') as f:
+            data = jsonc.loads(f.read())
+        cur = (current or '').lower()
+        hits = [p for p in _setting_paths(data) if cur in p.lower() or cur in HELP.get(p.split('.')[0], '').lower()]
+        return [app_commands.Choice(name=p[:100], value=p) for p in hits[:25]]
+    except Exception:
+        return []
 
 
 def _confirm_folder_dialogs(pid: int):
@@ -361,7 +402,10 @@ class DCSATC(Plugin):
             os.remove(off)
         text = "DCS-ATC is on. It starts with every mission."
         if server.status in [Status.RUNNING, Status.PAUSED] and not _app_running():
-            text += " It isn't running in the current mission: /mission restart starts it now."
+            await asyncio.to_thread(_start_app, self.app_dir())
+            await asyncio.sleep(5)
+            text += " Started it in the current mission." if _app_running() \
+                else " It didn't start in the current mission: /mission restart starts it."
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(text, ephemeral=ephemeral)
 
@@ -384,6 +428,125 @@ class DCSATC(Plugin):
         await interaction.response.send_message(
             "DCS-ATC is off" + (" and stopped." if stopped else ".") + " /dcsatc on switches it back on.",
             ephemeral=ephemeral)
+
+    def _config_path(self) -> str:
+        app = self.app_dir()
+        if not app:
+            raise ValueError("DCS-ATC is not installed.")
+        return os.path.join(app, 'config.jsonc')
+
+    async def _restart_app(self, server: Server) -> str:
+        if server.status not in [Status.RUNNING, Status.PAUSED]:
+            return "It loads the change with the next mission."
+        if os.path.exists(self.off_file(server)):
+            return "DCS-ATC is switched off; the change applies when you switch it on."
+        await asyncio.to_thread(_kill_app)
+        await asyncio.to_thread(_start_app, self.app_dir())
+        await asyncio.sleep(5)
+        return "DCS-ATC restarted with it." if _app_running() \
+            else "DCS-ATC didn't start again: /mission restart starts it."
+
+    @dcsatc.command(name="settings", description="Show DCS-ATC's settings (or one of them)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.autocomplete(setting=setting_autocomplete)
+    async def settings_cmd(self, interaction: discord.Interaction,
+                           server: app_commands.Transform[Server, utils.ServerTransformer],
+                           setting: str | None = None):
+        ephemeral = utils.get_ephemeral(interaction)
+        try:
+            with open(self._config_path(), encoding='utf-8-sig') as f:
+                data = jsonc.loads(f.read())
+        except Exception as ex:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(f"DCS-ATC settings: {ex}", ephemeral=ephemeral)
+            return
+        if setting:
+            top, _, sub = setting.partition('.')
+            if top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
+                # noinspection PyUnresolvedReferences
+                await interaction.response.send_message(f"There is no setting {setting}.", ephemeral=ephemeral)
+                return
+            value = data[top][sub] if sub else data[top]
+            text = f"**{setting}** = `{_show(value, setting)}`\n{HELP.get(top, '')}\nChange it with /dcsatc set."
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(text[:1990], ephemeral=ephemeral)
+            return
+        lines = [f"{k} = {_show(v, k)}" for k, v in data.items()]
+        chunks, cur = [], ""
+        for line in lines:
+            line = line if len(line) < 300 else line[:297] + "..."
+            if len(cur) + len(line) > 1850:
+                chunks.append(cur)
+                cur = ""
+            cur += line + "\n"
+        chunks.append(cur)
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(f"**DCS-ATC settings on {server.name}** (details: /dcsatc settings "
+                                                f"setting:<name>)\n```\n{chunks[0]}```", ephemeral=ephemeral)
+        for chunk in chunks[1:]:
+            await interaction.followup.send(f"```\n{chunk}```", ephemeral=ephemeral)
+
+    @dcsatc.command(name="set", description="Change a DCS-ATC setting (DCS-ATC restarts to load it)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.autocomplete(setting=setting_autocomplete)
+    @app_commands.describe(value="New value: true/false, a number, text, or JSON like [300, 2700]",
+                           restart="Restart DCS-ATC now so it uses the change (default yes)")
+    async def set_cmd(self, interaction: discord.Interaction,
+                      server: app_commands.Transform[Server, utils.ServerTransformer],
+                      setting: str, value: str, restart: bool = True):
+        async def job(status) -> str:
+            top, _, sub = setting.partition('.')
+            if top in SECRET:
+                return f"{top} is a secret: set it on the server, not in Discord."
+            path = self._config_path()
+            with open(path, encoding='utf-8-sig') as f:
+                text = f.read()
+            data = jsonc.loads(text)
+            if top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
+                return f"There is no setting {setting}. Pick one from the list."
+            old = data[top][sub] if sub else data[top]
+            try:
+                new = json.loads(value)
+            except ValueError:
+                new = value
+            if isinstance(old, str) and not isinstance(new, str):
+                new = value
+            elif isinstance(old, bool) and not isinstance(new, bool):
+                return f"{setting} is true or false, not {value}."
+            elif isinstance(old, (int, float)) and not isinstance(old, bool) and \
+                    (isinstance(new, bool) or not isinstance(new, (int, float))):
+                return f"{setting} is a number, not {value}."
+            elif isinstance(old, (dict, list)) and type(new) is not type(old):
+                return f"{setting} needs JSON like {json.dumps(old)[:80]}."
+            if new == old:
+                return f"{setting} is already {_show(old, setting)}."
+            path_key = (top, sub) if sub else (top,)
+            new_text = jsonc.set_value(text, path_key, new)
+            shutil.copy2(path, path + '.dcssb-bak')
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(new_text)
+            msg = f"{setting}: {_show(old, setting)} -> {_show(new, setting)}."
+            if restart:
+                msg += " " + await self._restart_app(server)
+            else:
+                msg += " DCS-ATC uses it after its next start (/dcsatc restart)."
+            return msg
+        await self._work(interaction, f"Changing {setting} ...", job)
+
+    @dcsatc.command(name="restart", description="Restart DCS-ATC in the running mission")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    async def restart_cmd(self, interaction: discord.Interaction,
+                          server: app_commands.Transform[Server, utils.ServerTransformer]):
+        async def job(status) -> str:
+            if not self.installed_version():
+                return "DCS-ATC is not installed."
+            if server.status not in [Status.RUNNING, Status.PAUSED]:
+                return "No mission is running; DCS-ATC starts with the next one."
+            return await self._restart_app(server)
+        await self._work(interaction, "Restarting DCS-ATC ...", job)
 
     @dcsatc.command(name="update", description="Update DCS-ATC to the newest release (or the version you give)")
     @app_commands.guild_only()
@@ -473,7 +636,7 @@ class DCSATC(Plugin):
 
     # ---- Real weather with a time you pick --------------------------------------------------------------------------
 
-    @command(description="Real weather from an airport, with the mission time you pick (date stays)")
+    @command(name="realweather", description="Real weather from an airport, with the mission time you pick (date stays)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     @app_commands.rename(idx="airport")
