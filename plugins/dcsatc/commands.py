@@ -19,12 +19,13 @@ import discord
 import psutil
 import ssl
 
-from core import Plugin, Group, utils, Server, Status, command, MizFile
+from core import Plugin, Group, utils, Server, Status, command, MizFile, Coalition
 from discord import app_commands
 from services.bot import DCSServerBot
 
 from . import jsonc
 from .settings_help import HELP, SECRET
+from .listener import DCSATCEventListener
 
 REPO_API = "https://api.github.com/repos/Iceman1991/DCS-ATC-Release/releases"
 ASSET_PREFIX = "https://github.com/Iceman1991/DCS-ATC-Release/releases/download/"
@@ -174,7 +175,7 @@ async def time_autocomplete(interaction: discord.Interaction, current: str) -> l
             if not current or current.lower() in x or current.lower() in labels.get(x, '').lower()][:25]
 
 
-class DCSATC(Plugin):
+class DCSATC(Plugin[DCSATCEventListener]):
     """/dcsatc for DCS-ATC, /skyeye for DCSServerBot's SkyEye extension."""
 
     dcsatc = Group(name="dcsatc", description="Manage DCS-ATC on the server")
@@ -637,29 +638,62 @@ class DCSATC(Plugin):
         new_filename, _ = await ext.run_realweather(target, tmpname)
         return new_filename
 
-    # ---- Real weather with a time you pick --------------------------------------------------------------------------
+    # ---- Real weather (replaces DCSServerBot's /realweather and -realweather) ----------------------------------------
 
-    @command(name="realweather", description="Real weather from an airport, with the mission time you pick (date stays)")
+    async def change_weather(self, server: Server, icao: str, parts: dict[str, bool], time: str,
+                             use_orig: bool) -> tuple[str, str, str]:
+        """Real weather from icao into the copy of the mission DCS isn't running. Returns (old file, new file, text)."""
+        seconds = None if time in ("mission", "real") else _parse_time(time)
+        config = {"options": {
+            "weather": {"enable": True, "icao": icao, **{k: {"enable": v} for k, v in parts.items()}},
+            "time": {"enable": time == "real"},
+            "date": {"enable": False}
+        }}
+        filename = await server.get_current_mission_file()
+        new_filename = await self._apply_realweather(server, filename, config, use_orig)
+        if seconds is not None:
+            def set_time():
+                miz = MizFile(new_filename)
+                miz.start_time = seconds
+                miz.save()
+            await asyncio.to_thread(set_time)
+        if new_filename != filename:
+            await server.replaceMission(int(server.settings['listStartIndex']), new_filename)
+        off = [k for k, v in parts.items() if not v]
+        text = f"Weather from {icao}" + (f" (not {', '.join(off)})" if off else "")
+        text += {"mission": ", mission time kept", "real": ", real time now"}.get(time, f", time {time}")
+        return filename, new_filename, text + ", date kept."
+
+    async def reload_with(self, server: Server, new_filename: str, was: Status) -> None:
+        if was in [Status.RUNNING, Status.PAUSED]:
+            await server.loadMission(new_filename, modify_mission=False, use_orig=False)
+            if server.status == Status.STOPPED:
+                await server.start()
+
+    @command(name="realweather", description="Real weather from an airport; pick the parts and the time (date stays)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     @app_commands.rename(idx="airport")
     @app_commands.describe(idx="Airport whose current weather to use",
                            time="mission = keep, real = real time now, or a time like 06:30 (local)",
-                           use_orig="Start from your original mission (recommended)")
+                           coalition="Only list this side's airports",
+                           use_orig="Start from your original mission (recommended)",
+                           wind="Change wind (default yes)", clouds="Change clouds (default yes)",
+                           fog="Change fog (default yes)", dust="Change dust (default yes)",
+                           temperature="Change temperature (default yes)", pressure="Change pressure (default yes)")
     @app_commands.autocomplete(idx=utils.airbase_autocomplete, time=time_autocomplete)
     async def weather(self, interaction: discord.Interaction,
                       server: app_commands.Transform[Server, utils.ServerTransformer(
                           status=[Status.RUNNING, Status.PAUSED, Status.STOPPED])],
-                      idx: int, time: str = "mission", use_orig: bool = True):
+                      idx: int, time: str = "mission", coalition: Coalition | None = None,
+                      wind: bool = True, clouds: bool = True, fog: bool = True, dust: bool = True,
+                      temperature: bool = True, pressure: bool = True, use_orig: bool = True):
         ephemeral = utils.get_ephemeral(interaction)
-        seconds = None
-        if time not in ("mission", "real"):
-            seconds = _parse_time(time)
-            if seconds is None:
-                # noinspection PyUnresolvedReferences
-                await interaction.response.send_message(
-                    f"\"{time}\" isn't a time. Use mission, real, or a time like 06:30.", ephemeral=ephemeral)
-                return
+        if time not in ("mission", "real") and _parse_time(time) is None:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(
+                f"\"{time}\" isn't a time. Use mission, real, or a time like 06:30.", ephemeral=ephemeral)
+            return
         if not server.current_mission or idx >= len(server.current_mission.airbases):
             # noinspection PyUnresolvedReferences
             await interaction.response.send_message("Pick the airport from the list.", ephemeral=ephemeral)
@@ -672,44 +706,41 @@ class DCSATC(Plugin):
             return
         # noinspection PyUnresolvedReferences
         await interaction.response.defer(ephemeral=ephemeral)
-        if server.is_populated() and not await utils.yn_question(
-                interaction, "Players are on the server. Reload the mission with the new weather now?",
-                ephemeral=ephemeral):
-            await interaction.followup.send("Weather not changed.", ephemeral=ephemeral)
-            return
+        status = server.status
+        later = False
+        if status in [Status.RUNNING, Status.PAUSED] and server.is_populated():
+            answer = await utils.populated_question(
+                interaction, "Changing the weather reloads the mission.", ephemeral=ephemeral)
+            if answer not in ('yes', 'later'):
+                await interaction.followup.send("Weather not changed.", ephemeral=ephemeral)
+                return
+            later = answer == 'later'
         msg = await interaction.followup.send("Changing the weather ...", ephemeral=ephemeral, wait=True)
+        stopped = False
         try:
-            on = {"enable": True}
-            config = {"options": {
-                "weather": {"enable": True, "icao": airbase['code'], "wind": on, "clouds": on, "fog": on,
-                            "dust": on, "temperature": on, "pressure": on},
-                "time": {"enable": time == "real"},
-                "date": {"enable": False}
-            }}
-            filename = await server.get_current_mission_file()
-            status = server.status
-            new_filename = await self._apply_realweather(server, filename, config, use_orig)
-            if seconds is not None:
-                def set_time():
-                    miz = MizFile(new_filename)
-                    miz.start_time = seconds
-                    miz.save()
-                await asyncio.to_thread(set_time)
-            if new_filename != filename:
-                await server.replaceMission(int(server.settings['listStartIndex']), new_filename)
-            text = f"Weather from {airbase['name']} ({airbase['code']})"
-            text += {"mission": ", mission time kept", "real": ", real time now"}.get(time, f", time {time}")
-            text += ", date kept."
-            if status in [Status.RUNNING, Status.PAUSED]:
-                await server.loadMission(new_filename, modify_mission=False, use_orig=False)
+            if not later and status in [Status.RUNNING, Status.PAUSED] and \
+                    not server.locals.get('mission_rewrite', True):
+                await server.stop()
+                stopped = True
+            parts = dict(wind=wind, clouds=clouds, fog=fog, dust=dust, temperature=temperature, pressure=pressure)
+            _, new_filename, text = await self.change_weather(server, airbase['code'], parts, time, use_orig)
+            text = text.replace(f"from {airbase['code']}", f"from {airbase['name']} ({airbase['code']})", 1)
+            if later:
+                server.on_empty = {"method": "load", "mission_file": new_filename, "user": interaction.user}
+                text += " The mission reloads with it when the server is empty."
+            elif status in [Status.RUNNING, Status.PAUSED]:
+                await self.reload_with(server, new_filename, status)
                 text += " Mission reloaded."
+            await self.bot.audit("changed weather", server=server, user=interaction.user)
             await msg.edit(content=text)
         except ValueError:
             await msg.edit(content="The RealWeather extension isn't loaded on this server.")
         except Exception as ex:
-            self.log.exception("weather")
+            self.log.exception("realweather")
             await msg.edit(content=f"Couldn't change the weather: {ex}")
-
+        finally:
+            if stopped and server.status == Status.STOPPED:
+                await server.start()
 
     # ---- SkyEye (DCSServerBot's own SkyEye extension) ---------------------------------------------------------------
 
@@ -819,4 +850,4 @@ class DCSATC(Plugin):
 
 
 async def setup(bot: DCSServerBot):
-    await bot.add_cog(DCSATC(bot))
+    await bot.add_cog(DCSATC(bot, DCSATCEventListener))

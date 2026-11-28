@@ -22,7 +22,7 @@ Discord commands for DCS-ATC on a DCSServerBot server (role DCS Admin):
 | `/skyeye on` / `off` | Same as `/extension enable` / `disable SkyEye`: starts or stops it now and keeps that setting |
 | `/skyeye update` | Downloads the newest SkyEye and restarts it if it was running |
 
-**Weather:** `/realweather <server> <airport> [time] [use_orig]` (replaces DCSServerBot's own /realweather: remove `realweather` from opt_plugins) applies the airport's real weather (all of wind, clouds, fog, dust, temperature, pressure) through the RealWeather extension and sets the mission time: `mission` keeps it, `real` uses the real time now, or a time like `06:30`. The date is never changed. Reloads the mission (asks first if players are on).
+**Weather:** `/realweather airport [time] [coalition] [wind clouds fog dust temperature pressure] [use_orig]` replaces DCSServerBot's own /realweather (remove `realweather` from opt_plugins): every part on by default, date never changed, time = mission / real / HH:MM; asks Yes / Later / No when people fly (Later = reload when empty); honours `mission_rewrite: false`. In game: `-realweather <icao|airport> [real|HH:MM]` (DCS Admin).
 
 `config.jsonc`, `charts.jsonc` and `frequencies.jsonc` are copied to `Saved Games\DCS-ATC-DCSServerBot-backup` before every
 install, update and uninstall and put back afterwards.
