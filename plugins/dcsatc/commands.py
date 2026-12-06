@@ -1,7 +1,8 @@
-"""DCS-ATC for DCSServerBot: status, on/off, install, update and uninstall of DCS-ATC from Discord.
+"""DCS Theatre Control (formerly DCS-ATC) for DCSServerBot: status, on/off, install, update and uninstall from Discord.
 
-DCS-ATC (https://github.com/Iceman1991/DCS-ATC-Release) is installed by its own Inno setup. On a dedicated server the
-DCS hook in Saved Games starts DcsAtc.exe --auto with every mission, unless Scripts\\DcsAtc\\DcsAtcOff.txt exists.
+DCS Theatre Control (https://github.com/Iceman1991/DCS-ATC-Release) is installed by its own Inno setup. On a dedicated
+server the DCS hook in Saved Games starts DcsTheatreControl.exe --auto with every mission, unless
+Scripts\\DcsTheatreControl\\DcsTheatreControlOff.txt exists (before 0.93.0: DcsAtc.exe, Scripts\\DcsAtc\\DcsAtcOff.txt).
 This plugin uses exactly those mechanisms: the switch file, the setup from the release, and Inno's uninstaller.
 """
 import asyncio
@@ -27,13 +28,19 @@ from . import jsonc
 from .settings_help import HELP, SECRET
 from .listener import DCSATCEventListener
 
-REPO_API = "https://api.github.com/repos/Iceman1991/DCS-ATC-Release/releases"
-ASSET_PREFIX = "https://github.com/Iceman1991/DCS-ATC-Release/releases/download/"
-FULL_ZIP, SMALL_ZIP, MANIFEST = "DCS-ATC.zip", "DCS-ATC-Update.zip", "manifest.json"
+# Renamed to DCS Theatre Control in 0.93.0 (Dec 2026): new names first, the DCS Theatre Control ones still work.
+REPO_APIS = ["https://api.github.com/repos/Iceman1991/DCS-Theatre-Control-Release/releases",
+             "https://api.github.com/repos/Iceman1991/DCS-ATC-Release/releases"]
+ASSET_PREFIXES = ("https://github.com/Iceman1991/DCS-Theatre-Control-Release/releases/download/",
+                  "https://github.com/Iceman1991/DCS-ATC-Release/releases/download/")
+FULL_ZIPS = ("DCS-Theatre-Control.zip", "DCS-ATC.zip")
+SMALL_ZIPS = ("DCS-Theatre-Control-Update.zip", "DCS-ATC-Update.zip")
+MANIFEST = "manifest.json"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B7E2C1A-4D2F-4E8B-9A11-DC5A7C0A7C01}_is1"
-APP_KEY = r"Software\DCS-ATC"
+APP_KEYS = (r"Software\DCS Theatre Control", r"Software\DCS Theatre Control")
+EXES = ("DcsTheatreControl.exe", "DcsAtc.exe")   # an install updated from DCS-ATC has both (same program)
 # Your own files in the app folder: kept over every install, update and uninstall (charts\ stays the release's).
-KEEP = ["config.jsonc", "charts.jsonc", "frequencies.jsonc"]
+KEEP = ["config.jsonc", "charts.jsonc", "frequencies.jsonc", "modules.txt"]
 SETUP_TIMEOUT = 20 * 60
 
 
@@ -66,10 +73,17 @@ def _sha256(path: str) -> str:
     return h.hexdigest()
 
 
+_EXE_NAMES = {e.lower() for e in EXES}
+
+
+def _exe(app: str) -> str | None:
+    return next((os.path.join(app, e) for e in EXES if os.path.exists(os.path.join(app, e))), None)
+
+
 def _kill_app() -> int:
     n = 0
     for p in psutil.process_iter(['name']):
-        if (p.info['name'] or '').lower() == 'dcsatc.exe':
+        if (p.info['name'] or '').lower() in _EXE_NAMES:
             try:
                 p.kill()
                 p.wait(10)
@@ -80,12 +94,13 @@ def _kill_app() -> int:
 
 
 def _app_running() -> bool:
-    return any((p.info['name'] or '').lower() == 'dcsatc.exe' for p in psutil.process_iter(['name']))
+    return any((p.info['name'] or '').lower() in _EXE_NAMES for p in psutil.process_iter(['name']))
 
 
 def _start_app(app: str) -> None:
-    """Start DcsAtc.exe --auto the way the DCS hook does (start "DCS-ATC" /min ...): own console, minimized."""
-    exe = os.path.join(app, 'DcsAtc.exe')
+    """Start the app with --auto the way the DCS hook does (start "DCS Theatre Control" /min ...): own console,
+    minimized."""
+    exe = _exe(app)
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 7   # SW_SHOWMINNOACTIVE
@@ -177,9 +192,9 @@ async def time_autocomplete(interaction: discord.Interaction, current: str) -> l
 
 
 class DCSATC(Plugin[DCSATCEventListener]):
-    """/dcsatc for DCS-ATC, /skyeye for DCSServerBot's SkyEye extension."""
+    """/dcsatc for DCS Theatre Control, /skyeye for DCSServerBot's SkyEye extension."""
 
-    dcsatc = Group(name="dcsatc", description="Manage DCS-ATC on the server")
+    dcsatc = Group(name="dcsatc", description="Manage DCS Theatre Control on the server")
 
     def __init__(self, bot: DCSServerBot, eventlistener=None):
         super().__init__(bot, eventlistener)
@@ -190,15 +205,25 @@ class DCSATC(Plugin[DCSATCEventListener]):
     @staticmethod
     def app_dir() -> str | None:
         d = _reg(UNINSTALL_KEY, 'Inno Setup: App Path') or _reg(UNINSTALL_KEY, 'InstallLocation')
-        return d.rstrip('\\') if d and os.path.exists(os.path.join(d, 'DcsAtc.exe')) else None
+        return d.rstrip('\\') if d and _exe(d) else None
 
     @staticmethod
     def installed_version() -> str | None:
         return _reg(UNINSTALL_KEY, 'DisplayVersion') if DCSATC.app_dir() else None
 
     @staticmethod
-    def off_file(server: Server) -> str:
-        return os.path.join(server.instance.home, 'Scripts', 'DcsAtc', 'DcsAtcOff.txt')
+    def off_files(server: Server) -> list[str]:
+        """The hook's off switch: new name since 0.93.0, old one for an older hook. The one in use comes first."""
+        scripts = os.path.join(server.instance.home, 'Scripts')
+        new = os.path.join(scripts, 'DcsTheatreControl', 'DcsTheatreControlOff.txt')
+        old = os.path.join(scripts, 'DcsAtc', 'DcsAtcOff.txt')
+        if os.path.exists(os.path.join(scripts, 'Hooks', 'DcsAtcHook.lua')) and \
+                not os.path.exists(os.path.join(scripts, 'Hooks', 'DcsTheatreControlHook.lua')):
+            return [old, new]
+        return [new, old]
+
+    def is_off(self, server: Server) -> bool:
+        return any(os.path.exists(f) for f in self.off_files(server))
 
     @staticmethod
     def backup_dir(_app: str | None = None) -> str:
@@ -214,10 +239,18 @@ class DCSATC(Plugin[DCSATCEventListener]):
 
     async def latest_release(self, version: str | None = None) -> dict:
         """Newest release (betas included), or the one with that version."""
+        releases = None
         async with await self._session() as s:
-            async with s.get(REPO_API, params={"per_page": 20}, raise_for_status=True,
-                             proxy=self.node.proxy, proxy_auth=self.node.proxy_auth) as r:
-                releases = [x for x in await r.json() if not x.get('draft')]
+            for api in REPO_APIS:   # the repo is renamed some time after 0.93.0: new name first, old one on 404
+                async with s.get(api, params={"per_page": 20}, proxy=self.node.proxy,
+                                 proxy_auth=self.node.proxy_auth) as r:
+                    if r.status == 404:
+                        continue
+                    r.raise_for_status()
+                    releases = [x for x in await r.json() if not x.get('draft')]
+                    break
+        if releases is None:
+            raise ValueError("The release repository was not found on GitHub.")
         if version:
             releases = [x for x in releases if x['tag_name'].lstrip('v') == version.lstrip('v')]
             if not releases:
@@ -227,10 +260,12 @@ class DCSATC(Plugin[DCSATCEventListener]):
         return max(releases, key=lambda x: _num(x['tag_name']))
 
     @staticmethod
-    def _asset(release: dict, name: str) -> dict | None:
-        for a in release.get('assets', []):
-            if a['name'] == name and a['browser_download_url'].startswith(ASSET_PREFIX):
-                return a
+    def _asset(release: dict, *names: str) -> dict | None:
+        """The first of these names the release has (new name before the old one)."""
+        for name in names:
+            for a in release.get('assets', []):
+                if a['name'] == name and a['browser_download_url'].startswith(ASSET_PREFIXES):
+                    return a
         return None
 
     async def _download(self, asset: dict, target: str):
@@ -249,9 +284,9 @@ class DCSATC(Plugin[DCSATCEventListener]):
             raise IOError(f"{asset['name']}: checksum does not match")
 
     async def _small_is_enough(self, release: dict, app: str | None) -> bool:
-        """Like DCS-ATC's own updater: the small update only if every big file of this release is already here."""
+        """Like DCS Theatre Control's own updater: the small update only if every big file of this release is already here."""
         manifest = self._asset(release, MANIFEST)
-        if not app or not manifest or not self._asset(release, SMALL_ZIP):
+        if not app or not manifest or not self._asset(release, *SMALL_ZIPS):
             return False
         try:
             async with await self._session() as s:
@@ -270,7 +305,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
 
             return await asyncio.to_thread(have_all)
         except Exception as ex:
-            self.log.warning(f"DCS-ATC: manifest not usable, taking the full setup: {ex}")
+            self.log.warning(f"DCS Theatre Control: manifest not usable, taking the full setup: {ex}")
             return False
 
     # ---- your own files ---------------------------------------------------------------------------------------------
@@ -304,23 +339,28 @@ class DCSATC(Plugin[DCSATCEventListener]):
         if app:
             self.save_own_files(app)
         # the setup preselects these in its folder dialogs (we press OK there): this server's Saved Games and DCS
-        _reg_set(APP_KEY, 'ServerSavedGames', server.instance.home)
-        _reg_set(APP_KEY, 'ServerDcs', self.node.installation)
+        for key in APP_KEYS:   # the setup reads the new key, the old one before 0.93.0
+            _reg_set(key, 'ServerSavedGames', server.instance.home)
+            _reg_set(key, 'ServerDcs', self.node.installation)
         small = await self._small_is_enough(release, app)
-        asset = self._asset(release, SMALL_ZIP if small else FULL_ZIP)
+        asset = self._asset(release, *(SMALL_ZIPS if small else FULL_ZIPS))
         if not asset:
-            raise ValueError(f"Release {release['tag_name']} has no {FULL_ZIP}.")
+            raise ValueError(f"Release {release['tag_name']} has no {FULL_ZIPS[0]}.")
         tmp = os.path.join(os.environ.get('TEMP', os.path.expanduser('~')), 'DcsAtc-DCSServerBot')
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
         zip_path = os.path.join(tmp, asset['name'])
         await status(f"Downloading {asset['name']} ({asset['size'] // (1 << 20)} MB) ...")
         await self._download(asset, zip_path)
-        setup_name = asset['name'][:-4] + '-Setup.exe'
         with zipfile.ZipFile(zip_path) as z:
+            setups = [n for n in z.namelist() if n.lower().endswith('-setup.exe') and '/' not in n]
+            if not setups:
+                raise ValueError(f"{asset['name']} has no setup in it.")
+            want = asset['name'][:-4] + '-Setup.exe'
+            setup_name = want if want in setups else setups[0]
             z.extract(setup_name, tmp)
         os.remove(zip_path)
-        await status(f"Installing DCS-ATC {release['tag_name'].lstrip('v')} ...")
+        await status(f"Installing DCS Theatre Control {release['tag_name'].lstrip('v')} ...")
         await asyncio.to_thread(_kill_app)
         args = [os.path.join(tmp, setup_name), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/LANG=en',
                 '/LOG=' + os.path.join(tmp, 'setup.log')]
@@ -331,7 +371,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
             raise RuntimeError(f"The setup ended with code {code}, see {os.path.join(tmp, 'setup.log')}")
         app = self.app_dir()
         if not app:
-            raise RuntimeError(f"The setup finished, but DCS-ATC is not there. See {os.path.join(tmp, 'setup.log')}")
+            raise RuntimeError(f"The setup finished, but DCS Theatre Control is not there. See {os.path.join(tmp, 'setup.log')}")
         self.restore_own_files(app)
         shutil.rmtree(tmp, ignore_errors=True)
         return release['tag_name'].lstrip('v')
@@ -340,7 +380,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
         app = self.app_dir()
         uninstaller = (_reg(UNINSTALL_KEY, 'UninstallString') or '').strip('"')
         if not app or not os.path.exists(uninstaller):
-            raise ValueError("DCS-ATC is not installed.")
+            raise ValueError("DCS Theatre Control is not installed.")
         self.save_own_files(app)
         await asyncio.to_thread(_kill_app)
         code = await asyncio.to_thread(_run, [uninstaller, '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'])
@@ -355,7 +395,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
         await interaction.response.send_message(start, ephemeral=ephemeral)
         msg = await interaction.original_response()
         if self.busy.locked():
-            await msg.edit(content="DCS-ATC: another install, update or uninstall is still running.")
+            await msg.edit(content="DCS Theatre Control: another install, update or uninstall is still running.")
             return
 
         async def status(text: str):
@@ -365,10 +405,10 @@ class DCSATC(Plugin[DCSATCEventListener]):
             try:
                 await msg.edit(content=await job(status))
             except Exception as ex:
-                self.log.exception("DCS-ATC")
-                await msg.edit(content=f"DCS-ATC: {ex}")
+                self.log.exception("DCS Theatre Control")
+                await msg.edit(content=f"DCS Theatre Control: {ex}")
 
-    @dcsatc.command(name="status", description="DCS-ATC version, newest release and whether it is on")
+    @dcsatc.command(name="status", description="DCS Theatre Control version, newest release and whether it is on")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def status_cmd(self, interaction: discord.Interaction,
@@ -381,18 +421,18 @@ class DCSATC(Plugin[DCSATCEventListener]):
             latest = (await self.latest_release())['tag_name'].lstrip('v')
         except Exception as ex:
             latest = f"unknown ({ex})"
-        embed = discord.Embed(title=f"DCS-ATC on {server.name}", color=discord.Color.blue())
+        embed = discord.Embed(title=f"DCS Theatre Control on {server.name}", color=discord.Color.blue())
         embed.add_field(name="Installed", value=version or "not installed")
         embed.add_field(name="Newest release", value=latest)
         if version:
-            embed.add_field(name="Switched", value="off" if os.path.exists(self.off_file(server)) else "on")
+            embed.add_field(name="Switched", value="off" if self.is_off(server) else "on")
             embed.add_field(name="Running now", value="yes" if _app_running() else "no")
             embed.add_field(name="Folder", value=self.app_dir(), inline=False)
             if _num(latest) and _num(latest) > _num(version):
                 embed.set_footer(text="Update with /dcsatc update")
         await interaction.followup.send(embed=embed, ephemeral=ephemeral)
 
-    @dcsatc.command(name="on", description="Start DCS-ATC with every mission again")
+    @dcsatc.command(name="on", description="Start DCS Theatre Control with every mission again")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def switch_on(self, interaction: discord.Interaction,
@@ -400,12 +440,12 @@ class DCSATC(Plugin[DCSATCEventListener]):
         ephemeral = utils.get_ephemeral(interaction)
         if not self.installed_version():
             # noinspection PyUnresolvedReferences
-            await interaction.response.send_message("DCS-ATC is not installed, use /dcsatc install.", ephemeral=ephemeral)
+            await interaction.response.send_message("DCS Theatre Control is not installed, use /dcsatc install.", ephemeral=ephemeral)
             return
-        off = self.off_file(server)
-        if os.path.exists(off):
-            os.remove(off)
-        text = "DCS-ATC is on. It starts with every mission."
+        for off in self.off_files(server):
+            if os.path.exists(off):
+                os.remove(off)
+        text = "DCS Theatre Control is on. It starts with every mission."
         if server.status in [Status.RUNNING, Status.PAUSED] and not _app_running():
             await asyncio.to_thread(_start_app, self.app_dir())
             await asyncio.sleep(10)
@@ -414,7 +454,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(text, ephemeral=ephemeral)
 
-    @dcsatc.command(name="off", description="Stop DCS-ATC now and don't start it with missions")
+    @dcsatc.command(name="off", description="Stop DCS Theatre Control now and don't start it with missions")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def switch_off(self, interaction: discord.Interaction,
@@ -422,36 +462,36 @@ class DCSATC(Plugin[DCSATCEventListener]):
         ephemeral = utils.get_ephemeral(interaction)
         if not self.installed_version():
             # noinspection PyUnresolvedReferences
-            await interaction.response.send_message("DCS-ATC is not installed.", ephemeral=ephemeral)
+            await interaction.response.send_message("DCS Theatre Control is not installed.", ephemeral=ephemeral)
             return
-        off = self.off_file(server)
+        off = self.off_files(server)[0]
         os.makedirs(os.path.dirname(off), exist_ok=True)
         with open(off, 'w', encoding='utf-8') as f:
             f.write('off (DCSServerBot)\n')
         stopped = await asyncio.to_thread(_kill_app)
         # noinspection PyUnresolvedReferences
         await interaction.response.send_message(
-            "DCS-ATC is off" + (" and stopped." if stopped else ".") + " /dcsatc on switches it back on.",
+            "DCS Theatre Control is off" + (" and stopped." if stopped else ".") + " /dcsatc on switches it back on.",
             ephemeral=ephemeral)
 
     def _config_path(self) -> str:
         app = self.app_dir()
         if not app:
-            raise ValueError("DCS-ATC is not installed.")
+            raise ValueError("DCS Theatre Control is not installed.")
         return os.path.join(app, 'config.jsonc')
 
     async def _restart_app(self, server: Server) -> str:
         if server.status not in [Status.RUNNING, Status.PAUSED]:
             return "It loads the change with the next mission."
-        if os.path.exists(self.off_file(server)):
-            return "DCS-ATC is switched off; the change applies when you switch it on."
+        if self.is_off(server):
+            return "DCS Theatre Control is switched off; the change applies when you switch it on."
         await asyncio.to_thread(_kill_app)
         await asyncio.to_thread(_start_app, self.app_dir())
         await asyncio.sleep(10)
-        return "DCS-ATC restarted with it." if _app_running() \
-            else "DCS-ATC didn't start again: /mission restart starts it."
+        return "DCS Theatre Control restarted with it." if _app_running() \
+            else "DCS Theatre Control didn't start again: /mission restart starts it."
 
-    @dcsatc.command(name="config", description="Show DCS-ATC's settings (or one of them)")
+    @dcsatc.command(name="config", description="Show DCS Theatre Control's settings (or one of them)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     @app_commands.autocomplete(setting=setting_autocomplete)
@@ -464,7 +504,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 data = jsonc.loads(f.read())
         except Exception as ex:
             # noinspection PyUnresolvedReferences
-            await interaction.response.send_message(f"DCS-ATC settings: {ex}", ephemeral=ephemeral)
+            await interaction.response.send_message(f"DCS Theatre Control settings: {ex}", ephemeral=ephemeral)
             return
         if setting:
             top, _, sub = setting.partition('.')
@@ -487,17 +527,17 @@ class DCSATC(Plugin[DCSATCEventListener]):
             cur += line + "\n"
         chunks.append(cur)
         # noinspection PyUnresolvedReferences
-        await interaction.response.send_message(f"**DCS-ATC settings on {server.name}** (details: /dcsatc config "
+        await interaction.response.send_message(f"**DCS Theatre Control settings on {server.name}** (details: /dcsatc config "
                                                 f"setting:<name>)\n```\n{chunks[0]}```", ephemeral=ephemeral)
         for chunk in chunks[1:]:
             await interaction.followup.send(f"```\n{chunk}```", ephemeral=ephemeral)
 
-    @dcsatc.command(name="set", description="Change a DCS-ATC setting (DCS-ATC restarts to load it)")
+    @dcsatc.command(name="set", description="Change a DCS Theatre Control setting (DCS Theatre Control restarts to load it)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     @app_commands.autocomplete(setting=setting_autocomplete)
     @app_commands.describe(value="New value: true/false, a number, text, or JSON like [300, 2700]",
-                           restart="Restart DCS-ATC now so it uses the change (default yes)")
+                           restart="Restart DCS Theatre Control now so it uses the change (default yes)")
     async def set_cmd(self, interaction: discord.Interaction,
                       server: app_commands.Transform[Server, utils.ServerTransformer],
                       setting: str, value: str, restart: bool = True):
@@ -510,7 +550,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 text = f.read()
             data = jsonc.loads(text)
             if not sub and top not in data and top in HELP:
-                # a known setting the file doesn't have yet (DCS-ATC uses its default): add it
+                # a known setting the file doesn't have yet (DCS Theatre Control uses its default): add it
                 try:
                     new = json.loads(value)
                 except ValueError:
@@ -520,7 +560,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
                     f.write(jsonc.add_value(text, top, new))
                 msg = f"{setting} added: {_show(new, setting)}."
                 return msg + " " + (await self._restart_app(server) if restart else
-                                    "DCS-ATC uses it after its next start (/dcsatc restart).")
+                                    "DCS Theatre Control uses it after its next start (/dcsatc restart).")
             if top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
                 return f"There is no setting {setting}. Pick one from the list."
             old = data[top][sub] if sub else data[top]
@@ -548,24 +588,24 @@ class DCSATC(Plugin[DCSATCEventListener]):
             if restart:
                 msg += " " + await self._restart_app(server)
             else:
-                msg += " DCS-ATC uses it after its next start (/dcsatc restart)."
+                msg += " DCS Theatre Control uses it after its next start (/dcsatc restart)."
             return msg
         await self._work(interaction, f"Changing {setting} ...", job)
 
-    @dcsatc.command(name="restart", description="Restart DCS-ATC in the running mission")
+    @dcsatc.command(name="restart", description="Restart DCS Theatre Control in the running mission")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def restart_cmd(self, interaction: discord.Interaction,
                           server: app_commands.Transform[Server, utils.ServerTransformer]):
         async def job(status) -> str:
             if not self.installed_version():
-                return "DCS-ATC is not installed."
+                return "DCS Theatre Control is not installed."
             if server.status not in [Status.RUNNING, Status.PAUSED]:
-                return "No mission is running; DCS-ATC starts with the next one."
+                return "No mission is running; DCS Theatre Control starts with the next one."
             return await self._restart_app(server)
-        await self._work(interaction, "Restarting DCS-ATC ...", job)
+        await self._work(interaction, "Restarting DCS Theatre Control ...", job)
 
-    @dcsatc.command(name="update", description="Update DCS-ATC to the newest release (or the version you give)")
+    @dcsatc.command(name="update", description="Update DCS Theatre Control to the newest release (or the version you give)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def update_cmd(self, interaction: discord.Interaction,
@@ -573,30 +613,30 @@ class DCSATC(Plugin[DCSATCEventListener]):
         async def job(status) -> str:
             installed = self.installed_version()
             if not installed:
-                return "DCS-ATC is not installed, use /dcsatc install."
+                return "DCS Theatre Control is not installed, use /dcsatc install."
             release = await self.latest_release(version)
             if release['tag_name'].lstrip('v') == installed:
-                return f"DCS-ATC {installed} is already installed."
+                return f"DCS Theatre Control {installed} is already installed."
             new = await self._install(server, release, status)
-            return (f"DCS-ATC updated from {installed} to {new}. Your config, charts and frequencies were kept. "
+            return (f"DCS Theatre Control updated from {installed} to {new}. Your config, charts and frequencies were kept. "
                     f"Restart the server (/server restart) to load the new version.")
-        await self._work(interaction, "Checking for a DCS-ATC update ...", job)
+        await self._work(interaction, "Checking for a DCS Theatre Control update ...", job)
 
-    @dcsatc.command(name="install", description="Install DCS-ATC (newest release, or the version you give)")
+    @dcsatc.command(name="install", description="Install DCS Theatre Control (newest release, or the version you give)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def install_cmd(self, interaction: discord.Interaction,
                       server: app_commands.Transform[Server, utils.ServerTransformer], version: str | None = None):
         async def job(status) -> str:
             if self.installed_version():
-                return f"DCS-ATC {self.installed_version()} is already installed. Use /dcsatc update."
+                return f"DCS Theatre Control {self.installed_version()} is already installed. Use /dcsatc update."
             new = await self._install(server, await self.latest_release(version), status)
             kept = " Your saved config, charts and frequencies were put back." \
                 if os.path.isdir(self.backup_dir()) else ""
-            return f"DCS-ATC {new} installed.{kept} Restart the server (/server restart) to start it with missions."
-        await self._work(interaction, "Installing DCS-ATC ...", job)
+            return f"DCS Theatre Control {new} installed.{kept} Restart the server (/server restart) to start it with missions."
+        await self._work(interaction, "Installing DCS Theatre Control ...", job)
 
-    @dcsatc.command(name="uninstall", description="Uninstall DCS-ATC (your config, charts and frequencies are kept for a reinstall)")
+    @dcsatc.command(name="uninstall", description="Uninstall DCS Theatre Control (your config, charts and frequencies are kept for a reinstall)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     async def uninstall_cmd(self, interaction: discord.Interaction,
@@ -604,10 +644,10 @@ class DCSATC(Plugin[DCSATCEventListener]):
         async def job(status) -> str:
             app = self.app_dir()
             await self._uninstall()
-            return (f"DCS-ATC uninstalled. Your config, charts and frequencies are saved in "
+            return (f"DCS Theatre Control uninstalled. Your config, charts and frequencies are saved in "
                     f"{self.backup_dir(app)} and come back with /dcsatc install. "
                     f"Restart the server (/server restart) so DCS drops the hook.")
-        await self._work(interaction, "Uninstalling DCS-ATC ...", job)
+        await self._work(interaction, "Uninstalling DCS Theatre Control ...", job)
 
     @staticmethod
     def _twin(path: str) -> str:

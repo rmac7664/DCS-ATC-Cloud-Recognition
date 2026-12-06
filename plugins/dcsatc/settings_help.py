@@ -1,4 +1,4 @@
-"""Short English help for DCS-ATC's config.jsonc (its own comments are German)."""
+"""Short English help for DCS Theatre Control's config.jsonc (its own comments are German)."""
 
 HELP = {
     "PttKey": "PTT key (Windows virtual-key code, 163 = right Ctrl). Not used on a dedicated server.",
@@ -19,7 +19,11 @@ HELP = {
     "Frequencies": "Controller frequencies in MHz (ATIS, Ground, Tower, Approach, Range, Center, RedCrown, AWACS, Tanker, JTAC).",
     "AwacsBullseye": "AWACS gives picture and updates as bullseye; false = BRAA from the player.",
     "AwacsNewGroupNm": "AWACS calls new groups out to this range (40-200 NM).",
+    "AwacsBraaTypes": "Aircraft types (start of the DCS type name, e.g. [\"F-4E\"]) that get picture and answers in BRAA instead of bullseye.",
     "AwacsMissionFreq": "false = DCS-ATC's AWACS stays on Frequencies.AWACS, not the mission AWACS frequency.",
+    "Qra": "Alert airfields for scrambles, e.g. [{\"Field\": \"Kutaisi\", \"Side\": \"blue\", \"RangeNm\": 80}] (GCI / ground radar module).",
+    "WeaponZones": "Weapons status sectors (free, tight, hold), e.g. [{\"Name\": \"Batumi\", \"Status\": \"hold\", \"Lat\": 41.6, \"Lon\": 41.6, \"RadiusNm\": 20, \"Side\": \"blue\"}].",
+    "GciStyle": "Intercept control wording: nato, soviet (meters and km) or auto (soviet for red players in MiG/Su without datalink).",
     "Pronunciation": "How the voice says certain words, e.g. {\"Ramstein\": \"Rahm-shtine\"}.",
     "CenterNames": "Center name per map, e.g. {\"Nevada\": \"Seattle Center\"}.",
     "CenterSectors": "Several Center sectors per map (name, frequency, position, radius, side).",
@@ -68,6 +72,8 @@ HELP = {
     "AsrApiUrl": "Cloud speech recognition URL (OpenAI), empty = local.",
     "AsrApiKey": "Cloud speech recognition key (set on the server, not here).",
     "AsrApiModel": "Cloud speech recognition model, e.g. whisper-1.",
+    "Warbirds": "WWII 1944 mode per pilot: auto (WWII map or warbird type), on, off.",
+    "WarbirdCenter": "WWII maps: also an en-route controller (Neptune/Channel/Forager Control) besides Fighter Control.",
     "DebugLog": "Detailed atc-debug.txt for bug reports.",
     "UpdateCheck": "Check GitHub for a newer version at start.",
     "KneeboardPages": "Write kneeboard pages at mission start.",
