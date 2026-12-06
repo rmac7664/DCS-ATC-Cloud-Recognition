@@ -835,6 +835,67 @@ class DCSATC(Plugin[DCSATCEventListener]):
             return "\n".join(lines)
         await self._skyeye(interaction, server, "Checking SkyEye ...", job)
 
+    @staticmethod
+    def _skyeye_exe(server: Server) -> str | None:
+        ext = server.extensions.get('SkyEye')
+        cfg = (ext.config if ext else None) or ((server.node.locals.get('extensions') or {}).get('SkyEye') or {})
+        inst = cfg.get('installation')
+        return os.path.normcase(os.path.join(os.path.expandvars(inst), 'skyeye.exe')) if inst else None
+
+    def _skyeye_strays(self, server: Server) -> list[psutil.Process]:
+        """skyeye.exe processes from this install that the extension does not own (started by hand, or left
+        over after the extension was unloaded). They lock skyeye.exe, so an install/update fails with
+        'Access is denied', and the extension never starts its own copy."""
+        exe = self._skyeye_exe(server)
+        if not exe:
+            return []
+        ext = server.extensions.get('SkyEye')
+        owned = {p.pid for p in getattr(ext, 'processes', [])} if ext else set()
+        strays = []
+        for proc in psutil.process_iter(['pid', 'exe']):
+            try:
+                if proc.info['exe'] and os.path.normcase(proc.info['exe']) == exe and proc.pid not in owned:
+                    strays.append(proc)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return strays
+
+    async def _skyeye_start(self, server: Server, status) -> str:
+        """Stop any SkyEye on this install, then start it through DCSServerBot's extension (with the
+        extension's own config, Saved Games\\<instance>\\Config\\SkyEye.yaml). No download: the extension's
+        enable() reinstalls every time, which fails while any skyeye.exe is running."""
+        for proc in self._skyeye_strays(server):
+            await status("Stopping a SkyEye the bot wasn't managing ...")
+            with _Quiet():
+                proc.terminate()
+                await asyncio.to_thread(proc.wait, 10)
+        ext = server.extensions.get('SkyEye')
+        if not ext:
+            load = getattr(server, 'load_extension', None)
+            if not load:
+                return "SkyEye isn't loaded and this node can't load it from here. Use /skyeye on on the server's node."
+            ext = load('SkyEye')
+            server.extensions['SkyEye'] = ext
+        if not ext.config.get('enabled', True):
+            ext.config['enabled'] = True
+            await server.config_extension('SkyEye', {"Instance": {"enabled": True}})
+        if ext.is_running():
+            await asyncio.to_thread(ext.shutdown)
+            await asyncio.sleep(2)
+        await status("Starting SkyEye ...")
+        await ext.prepare()
+        ok = await ext.startup()
+        for _ in range(15):
+            if ok and ext.is_running() and getattr(ext, 'processes', None):
+                break
+            await asyncio.sleep(1)
+        if ok and getattr(ext, 'processes', None) and ext.is_running():
+            return "SkyEye is running."
+        srs = next((c.get('srs-server-address') for c in getattr(ext, 'configs', [])), None)
+        return ("SkyEye did not start. " +
+                (f"Is SRS up? SkyEye waits 10 s for SRS on {srs} and gives up. " if srs else "") +
+                "Check the DCSServerBot log.")
+
     @skyeye.command(name="restart", description="Restart SkyEye only (DCS keeps running)")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
@@ -842,13 +903,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
                              server: app_commands.Transform[Server, utils.ServerTransformer(
                                  status=[Status.RUNNING, Status.PAUSED])]):
         async def job(status) -> str:
-            if 'SkyEye' not in server.extensions:
-                return "SkyEye isn't loaded. Is it switched on? (/skyeye on)"
-            await server.run_on_extension('SkyEye', 'shutdown')
-            await asyncio.sleep(2)
-            await server.run_on_extension('SkyEye', 'prepare')
-            ok = await server.run_on_extension('SkyEye', 'startup')
-            return "SkyEye restarted." if ok else "SkyEye did not start again, check the DCSServerBot log."
+            return await self._skyeye_start(server, status)
         await self._skyeye(interaction, server, "Restarting SkyEye ...", job)
 
     @skyeye.command(name="on", description="Switch SkyEye on (starts now if the server is running)")
@@ -857,8 +912,10 @@ class DCSATC(Plugin[DCSATCEventListener]):
     async def skyeye_on(self, interaction: discord.Interaction,
                         server: app_commands.Transform[Server, utils.ServerTransformer]):
         async def job(status) -> str:
-            ok = await server.enable_extension('SkyEye')
-            return "SkyEye is on." if ok else "SkyEye could not be switched on, check the DCSServerBot log."
+            if server.status in [Status.RUNNING, Status.PAUSED]:
+                return await self._skyeye_start(server, status)
+            await server.config_extension('SkyEye', {"Instance": {"enabled": True}})
+            return "SkyEye is on. It starts with the server."
         await self._skyeye(interaction, server, "Switching SkyEye on ...", job)
 
     @skyeye.command(name="off", description="Stop SkyEye and keep it off (files stay installed)")
@@ -891,15 +948,27 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 await status("Stopping SkyEye ...")
                 await server.run_on_extension('SkyEye', 'shutdown')
                 await asyncio.sleep(2)
+            for proc in self._skyeye_strays(server):
+                with _Quiet():
+                    proc.terminate()
+                    await asyncio.to_thread(proc.wait, 10)
             await status(f"Downloading SkyEye {latest} ...")
             if not await server.run_on_extension('SkyEye', 'update', version=latest):
                 return "The SkyEye update failed, check the DCSServerBot log."
             server.extensions['SkyEye']._version = None
             if was_running:
-                await server.run_on_extension('SkyEye', 'prepare')
-                await server.run_on_extension('SkyEye', 'startup')
-            return f"SkyEye updated from {old} to {latest}." + (" It's running again." if was_running else "")
+                return f"SkyEye updated from {old} to {latest}. " + await self._skyeye_start(server, status)
+            return f"SkyEye updated from {old} to {latest}."
         await self._skyeye(interaction, server, "Checking for a SkyEye update ...", job)
+
+
+class _Quiet:
+    """Ignore a process that is gone or not ours to stop."""
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return exc_type is not None and issubclass(exc_type, (psutil.Error, TimeoutError))
 
 
 async def setup(bot: DCSServerBot):
