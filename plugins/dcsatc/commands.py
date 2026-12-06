@@ -860,7 +860,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 pass
         return strays
 
-    async def _skyeye_start(self, server: Server, status) -> str:
+    async def _skyeye_start(self, server: Server, status, reload: bool = False) -> str:
         """Stop any SkyEye on this install, then start it through DCSServerBot's extension (with the
         extension's own config, Saved Games\\<instance>\\Config\\SkyEye.yaml). No download: the extension's
         enable() reinstalls every time, which fails while any skyeye.exe is running."""
@@ -870,6 +870,13 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 proc.terminate()
                 await asyncio.to_thread(proc.wait, 10)
         ext = server.extensions.get('SkyEye')
+        if ext and reload:
+            # settings changed in nodes.yaml: the extension builds its SkyEye configs once, so start from a new one
+            if ext.is_running():
+                await asyncio.to_thread(ext.shutdown)
+                await asyncio.sleep(2)
+            server.extensions.pop('SkyEye', None)
+            ext = None
         if not ext:
             load = getattr(server, 'load_extension', None)
             if not load:
@@ -917,6 +924,30 @@ class DCSATC(Plugin[DCSATCEventListener]):
             await server.config_extension('SkyEye', {"Instance": {"enabled": True}})
             return "SkyEye is on. It starts with the server."
         await self._skyeye(interaction, server, "Switching SkyEye on ...", job)
+
+    @skyeye.command(name="callsign", description="Change SkyEye's callsign (restarts SkyEye if it's running)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.describe(callsign="New callsign, e.g. Ranger, Magic, Darkstar")
+    async def skyeye_callsign(self, interaction: discord.Interaction,
+                              server: app_commands.Transform[Server, utils.ServerTransformer],
+                              callsign: app_commands.Range[str, 2, 20]):
+        async def job(status) -> str:
+            name = " ".join(callsign.split())
+            if not all(c.isalpha() or c in " -" for c in name):
+                return "Use letters only (spaces and hyphens are fine), e.g. Ranger or Dark Star."
+            name = name.title()
+            ext = server.extensions.get('SkyEye')
+            old = next((c.get('callsign') for c in getattr(ext, 'configs', [])), None) if ext else None
+            # nodes.yaml (instance) wins over SkyEye.yaml, and the extension writes it into SkyEye.yaml on start
+            await server.config_extension('SkyEye', {"Instance": {"callsign": name}})
+            if server.status not in [Status.RUNNING, Status.PAUSED]:
+                return f"SkyEye's callsign is now {name}" + (f" (was {old})" if old else "") + \
+                    ". It takes effect when the server starts."
+            await status(f"Callsign set to {name}, restarting SkyEye ...")
+            result = await self._skyeye_start(server, status, reload=True)
+            return f"SkyEye's callsign is now {name}" + (f" (was {old})" if old else "") + ". " + result
+        await self._skyeye(interaction, server, "Changing SkyEye's callsign ...", job)
 
     @skyeye.command(name="off", description="Stop SkyEye and keep it off (files stay installed)")
     @app_commands.guild_only()
