@@ -12,6 +12,7 @@ Discord commands for DCS-ATC on a DCSServerBot server (role DCS Admin):
 | `/dcsatc config [setting]` | Shows DCS-ATC's config.jsonc (API keys masked), or one setting with an English explanation, its allowed values and its default if config.jsonc doesn't list it |
 | `/dcsatc set setting value [restart]` | Changes one setting in config.jsonc, comments kept, backup `config.jsonc.dcssb-bak`; restarts DCS-ATC so it uses it. Knows all 89 settings of 0.94, adds one the file doesn't list yet (e.g. `SynthWorkers`, `LlmFallback`), and checks type, range and allowed values. API keys can't be set from Discord. |
 | `/dcsatc download file` | Posts the server's `charts.jsonc` or `frequencies.jsonc` so you can edit it. |
+| `/dcsatc logs [hours]` | Posts atc-log.txt, atc-debug.txt, crash-log.txt and logbook.json as a zip, plus the debrief recordings of the last `hours` (default 6, 0 = none) that fit under Discord's 10 MB limit. |
 | `/dcsatc restart` | Restarts DCS-ATC in the running mission |
 
 **SkyEye** (DCSServerBot's own SkyEye extension, set up in nodes.yaml):

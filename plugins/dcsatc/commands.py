@@ -1176,6 +1176,76 @@ class DCSATC(Plugin[DCSATCEventListener]):
             msg += "\nDCS Theatre Control says:\n```\n" + "\n".join(notes[-10:])[:1200] + "\n```"
         return msg
 
+    @dcsatc.command(name="logs", description="Get DCS Theatre Control's logs (and recent recordings) as a zip")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.describe(hours="Recordings from the last this many hours (0 = logs only)")
+    async def logs_cmd(self, interaction: discord.Interaction,
+                       server: app_commands.Transform[Server, utils.ServerTransformer],
+                       hours: app_commands.Range[int, 0, 72] = 6):
+        ephemeral = utils.get_ephemeral(interaction)
+        app = self.app_dir()
+        if not app:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message("DCS Theatre Control is not installed on this server.",
+                                                    ephemeral=ephemeral)
+            return
+        # noinspection PyUnresolvedReferences
+        await interaction.response.defer(ephemeral=ephemeral)
+
+        def build() -> tuple[str, list[str], int]:
+            limit = 9 * 1024 * 1024          # Discord's upload limit for bots is 10 MB
+            out = os.path.join(app, 'tmp', f"dcsatc-logs-{time.strftime('%Y%m%d-%H%M%S')}.zip")
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            names, skipped = [], 0
+            with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                for n in ('atc-log.txt', 'atc-debug.txt', 'crash-log.txt', 'logbook.json', 'airfields.txt'):
+                    p = os.path.join(app, n)
+                    if os.path.exists(p):
+                        z.write(p, n)
+                        names.append(n)
+                if hours:
+                    cut = time.time() - hours * 3600
+                    rec = []
+                    for root, _, files in os.walk(os.path.join(app, 'debrief')):
+                        for f in files:
+                            p = os.path.join(root, f)
+                            try:
+                                m = os.path.getmtime(p)
+                            except OSError:
+                                continue
+                            if m >= cut:
+                                rec.append((m, p))
+                    taken = 0
+                    for _, p in sorted(rec, reverse=True):      # newest first, while the zip stays under the limit
+                        z.fp.flush()
+                        if os.path.getsize(out) + os.path.getsize(p) > limit:
+                            skipped += 1
+                            continue
+                        z.write(p, os.path.relpath(p, app))
+                        taken += 1
+                    if rec:
+                        names.append(f"debrief: {taken} files from the last {hours} h"
+                                     + (f" ({skipped} older ones left out, too big for Discord)" if skipped else ""))
+            return out, names, skipped
+
+        out, names, skipped = await asyncio.to_thread(build)
+        size = os.path.getsize(out)
+        if size > 9.5 * 1024 * 1024:
+            os.remove(out)
+            await interaction.followup.send("The logs are too big for Discord even without recordings.",
+                                            ephemeral=ephemeral)
+            return
+        try:
+            await interaction.followup.send(
+                f"DCS Theatre Control logs from {server.name}: {', '.join(names)} ({size // 1024} KB).",
+                file=discord.File(out, filename=os.path.basename(out)), ephemeral=ephemeral)
+        finally:
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+
     @dcsatc.command(name="download", description="Get the server's charts.jsonc or frequencies.jsonc to edit it")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
