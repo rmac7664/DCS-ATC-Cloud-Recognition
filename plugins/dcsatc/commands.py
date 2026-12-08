@@ -25,7 +25,10 @@ from discord import app_commands
 from services.bot import DCSServerBot
 
 from . import jsonc
-from .settings_help import HELP, SECRET
+from .settings_help import HELP, SECRET, DEFAULTS, RANGES, CHOICES
+
+# English names the settings window shows for German values
+CHOICE_ALIASES = {"AiFlightComms": {"full": "voll", "tactical": "taktisch", "off": "aus"}}
 from .listener import DCSATCEventListener
 
 # Renamed to DCS Theatre Control in 0.93.0 (Dec 2026): new names first, the DCS Theatre Control ones still work.
@@ -508,12 +511,25 @@ class DCSATC(Plugin[DCSATCEventListener]):
             return
         if setting:
             top, _, sub = setting.partition('.')
-            if top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
+            if not sub and top not in data and top in HELP:
+                # not in config.jsonc: DCS Theatre Control uses its default
+                value = DEFAULTS.get(top)
+                shown = f"`{_show(value, setting)}` (default, not in config.jsonc)" if value is not None \
+                    else "not set (default)"
+                extra = ""
+            elif top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
                 # noinspection PyUnresolvedReferences
                 await interaction.response.send_message(f"There is no setting {setting}.", ephemeral=ephemeral)
                 return
-            value = data[top][sub] if sub else data[top]
-            text = f"**{setting}** = `{_show(value, setting)}`\n{HELP.get(top, '')}\nChange it with /dcsatc set."
+            else:
+                value = data[top][sub] if sub else data[top]
+                shown = f"`{_show(value, setting)}`"
+                extra = ""
+            if not sub and top in CHOICES:
+                extra += f"\nValues: {', '.join(CHOICES[top])}"
+            if not sub and top in RANGES:
+                extra += f"\nRange: {RANGES[top][0]} to {RANGES[top][1]}"
+            text = f"**{setting}** = {shown}\n{HELP.get(top, '')}{extra}\nChange it with /dcsatc set."
             # noinspection PyUnresolvedReferences
             await interaction.response.send_message(text[:1990], ephemeral=ephemeral)
             return
@@ -549,26 +565,20 @@ class DCSATC(Plugin[DCSATCEventListener]):
             with open(path, encoding='utf-8-sig') as f:
                 text = f.read()
             data = jsonc.loads(text)
-            if not sub and top not in data and top in HELP:
-                # a known setting the file doesn't have yet (DCS Theatre Control uses its default): add it
-                try:
-                    new = json.loads(value)
-                except ValueError:
-                    new = value
-                shutil.copy2(path, path + '.dcssb-bak')
-                with open(path, 'w', encoding='utf-8') as f:
-                    f.write(jsonc.add_value(text, top, new))
-                msg = f"{setting} added: {_show(new, setting)}."
-                return msg + " " + (await self._restart_app(server) if restart else
-                                    "DCS Theatre Control uses it after its next start (/dcsatc restart).")
-            if top not in data or (sub and (not isinstance(data[top], dict) or sub not in data[top])):
+            missing = not sub and top not in data
+            if missing and top not in HELP:
                 return f"There is no setting {setting}. Pick one from the list."
-            old = data[top][sub] if sub else data[top]
+            if sub and (top not in data or not isinstance(data[top], dict) or sub not in data[top]):
+                return f"There is no setting {setting}. Pick one from the list."
+            # the file's value, or DCS Theatre Control's default for a setting the file doesn't list yet
+            old = DEFAULTS.get(top) if missing else (data[top][sub] if sub else data[top])
             try:
                 new = json.loads(value)
             except ValueError:
                 new = value
-            if isinstance(old, str) and not isinstance(new, str):
+            if old is None:
+                pass   # list/dict setting the file doesn't have: taken as given
+            elif isinstance(old, str) and not isinstance(new, str):
                 new = value
             elif isinstance(old, bool) and not isinstance(new, bool):
                 return f"{setting} is true or false, not {value}."
@@ -577,6 +587,29 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 return f"{setting} is a number, not {value}."
             elif isinstance(old, (dict, list)) and type(new) is not type(old):
                 return f"{setting} needs JSON like {json.dumps(old)[:80]}."
+            if isinstance(old, int) and not isinstance(old, bool) and isinstance(new, float):
+                if not new.is_integer():
+                    return f"{setting} is a whole number, not {value}."
+                new = int(new)
+            if not sub and top in CHOICES and isinstance(new, str):
+                new = CHOICE_ALIASES.get(top, {}).get(new.lower(), new)
+                match = next((c for c in CHOICES[top] if c.lower() == new.lower()), None)
+                if match is None:
+                    names = {v: k for k, v in CHOICE_ALIASES.get(top, {}).items()}
+                    return f"{setting} is one of: {', '.join(c + (f' ({names[c]})' if c in names else '') for c in CHOICES[top])}."
+                new = match
+            if not sub and top in RANGES and isinstance(new, (int, float)) and not isinstance(new, bool):
+                lo, hi = RANGES[top]
+                if not lo <= new <= hi:
+                    return f"{setting} goes from {lo} to {hi}."
+            if missing:
+                shutil.copy2(path, path + '.dcssb-bak')
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(jsonc.add_value(text, top, new))
+                msg = f"{setting} added: {_show(new, setting)} (was the default {_show(old, setting)})." \
+                    if old is not None else f"{setting} added: {_show(new, setting)}."
+                return msg + " " + (await self._restart_app(server) if restart else
+                                    "DCS Theatre Control uses it after its next start (/dcsatc restart).")
             if new == old:
                 return f"{setting} is already {_show(old, setting)}."
             path_key = (top, sub) if sub else (top,)
