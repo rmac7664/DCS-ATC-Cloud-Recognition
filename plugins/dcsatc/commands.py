@@ -22,6 +22,7 @@ import ssl
 
 from core import Plugin, Group, utils, Server, Status, command, MizFile, Coalition
 from discord import app_commands
+from discord.ext import commands
 from services.bot import DCSServerBot
 
 from . import jsonc
@@ -192,6 +193,49 @@ async def time_autocomplete(interaction: discord.Interaction, current: str) -> l
     labels = {"mission": "Keep the mission's time", "real": "Real time now at that airport"}
     return [app_commands.Choice(name=labels.get(x, x), value=x) for x in TIME_CHOICES
             if not current or current.lower() in x or current.lower() in labels.get(x, '').lower()][:25]
+
+
+# Files of DCS Theatre Control that can be dropped into the admin channel (config.jsonc goes through /dcsatc set).
+# name in the DCS Theatre Control folder -> (what it is, DCS Theatre Control reads it again by itself)
+UPLOADS = {
+    'charts.jsonc': (("airfield", "airfields"), False),   # read when DCS Theatre Control starts / the mission loads
+    'frequencies.jsonc': (("entry", "entries"), True),    # DCS Theatre Control applies it a few seconds after it changes
+}
+
+
+def _upload_name(filename: str) -> str | None:
+    """charts.jsonc / charts.json / Charts (1).jsonc ... -> the file name in the DCS Theatre Control folder."""
+    base = os.path.basename(filename).lower()
+    stem, ext = os.path.splitext(base)
+    if ext not in ('.jsonc', '.json'):
+        return None
+    stem = stem.split(' (')[0].strip()   # "charts (1)" from a browser download
+    name = stem + '.jsonc'
+    return name if name in UPLOADS else None
+
+
+def _diff(old: dict, new: dict) -> tuple[list[str], list[str], list[str]]:
+    added = [k for k in new if k not in old]
+    removed = [k for k in old if k not in new]
+    changed = [k for k in new if k in old and new[k] != old[k]]
+    return added, removed, changed
+
+
+def _names(items: list[str], limit: int = 8) -> str:
+    return ', '.join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
+
+
+def _log_lines_since(path: str, offset: int, words: tuple[str, ...]) -> list[str]:
+    """Lines DCS Theatre Control wrote to atc-log.txt after *offset* that mention one of *words*."""
+    try:
+        with open(path, 'rb') as f:
+            if os.path.getsize(path) < offset:
+                offset = 0   # log was rotated
+            f.seek(offset)
+            text = f.read().decode('utf-8', errors='replace')
+    except OSError:
+        return []
+    return [line.strip() for line in text.splitlines() if any(w in line for w in words)]
 
 
 class DCSATC(Plugin[DCSATCEventListener]):
@@ -1026,6 +1070,132 @@ class DCSATC(Plugin[DCSATCEventListener]):
         await self._skyeye(interaction, server, "Checking for a SkyEye update ...", job)
 
 
+
+    # ---- files dropped into Discord -----------------------------------------------------------------------------------
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.attachments:
+            return
+        drops = [(a, _upload_name(a.filename)) for a in message.attachments]
+        drops = [(a, n) for a, n in drops if n]
+        if not drops:
+            return
+        if not isinstance(message.author, discord.Member):
+            member = await self.bot.get_member(message.author.id)
+            if not member:
+                return
+            message.author = member
+        if not utils.check_roles(self.bot.roles['DCS Admin'], message.author):
+            return
+        server = self.bot.get_server(message, admin_only=True)
+        if not server:
+            return   # not the admin channel (or more than one server: use /dcsatc in the server's admin channel)
+        app = self.app_dir()
+        if not app:
+            await message.channel.send("DCS Theatre Control is not installed on this server.")
+            return
+        async with self.busy:
+            for attachment, name in drops:
+                try:
+                    reply = await self._take_file(server, app, attachment, name,
+                                                   force='replace' in (message.content or '').lower())
+                except Exception as ex:
+                    self.log.exception("DCS Theatre Control upload")
+                    reply = f"{name}: {ex}"
+                await message.reply(reply[:1990], mention_author=False)
+
+    async def _take_file(self, server: Server, app: str, attachment: discord.Attachment, name: str,
+                         force: bool = False) -> str:
+        what, live = UPLOADS[name]
+        if attachment.size > 5 * 1024 * 1024:
+            return f"{attachment.filename}: too big for {name} ({attachment.size // 1024} KB)."
+        raw = await attachment.read()
+        try:
+            text = raw.decode('utf-8-sig')
+        except UnicodeDecodeError:
+            return f"{attachment.filename} is not a UTF-8 text file. Nothing changed."
+        try:
+            new = jsonc.loads(text)
+        except Exception as ex:
+            return f"{attachment.filename} has a JSON error, nothing changed: {ex}"
+        if not isinstance(new, dict):
+            return f"{attachment.filename} must be one {{ ... }} object. Nothing changed."
+        if name == 'charts.jsonc':
+            bad = [k for k, v in new.items() if not isinstance(v, dict)]
+            if bad:
+                return f"charts.jsonc: every airfield must be a {{ ... }} entry, these aren't: {_names(bad)}. Nothing changed."
+        path = os.path.join(app, name)
+        old = {}
+        if os.path.exists(path):
+            try:
+                with open(path, encoding='utf-8-sig') as f:
+                    old = jsonc.loads(f.read())
+            except Exception:
+                old = {}
+        added, removed, changed = _diff(old if isinstance(old, dict) else {}, new)
+        if len(removed) > 3 and not force:
+            return (f"{attachment.filename} would remove {len(removed)} of the {len(old)} {what[1]} on the server "
+                    f"({_names(removed)}). Nothing changed. If that's what you want, drop it again with the word "
+                    f"`replace` in the message.")
+        if os.path.exists(path):
+            with open(path, 'rb') as f:
+                if f.read() == raw:
+                    return f"{name} on the server is already exactly this file. Nothing changed."
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        backup = f"{name}.{stamp}.dcssb-bak"
+        n = 1
+        while os.path.exists(os.path.join(app, backup)):
+            n += 1
+            backup = f"{name}.{stamp}-{n}.dcssb-bak"
+        if os.path.exists(path):
+            shutil.copy2(path, os.path.join(app, backup))
+        log = os.path.join(app, 'atc-log.txt')
+        offset = os.path.getsize(log) if os.path.exists(log) else 0
+        tmp = path + '.dcssb-new'
+        with open(tmp, 'wb') as f:
+            f.write(raw)
+        os.replace(tmp, path)
+
+        parts = [f"**{name}** replaced: {len(new)} {what[0] if len(new) == 1 else what[1]}"]
+        for label, items in (("new", added), ("changed", changed), ("removed", removed)):
+            if items:
+                parts.append(f"{label}: {_names(items)}")
+        msg = parts[0] + (" (" + "; ".join(parts[1:]) + ")" if len(parts) > 1 else ", no entry changed (comments or layout only)") + "."
+        if os.path.exists(os.path.join(app, backup)):
+            msg += f" Old file kept as `{backup}`."
+        if live:
+            if server.status in [Status.RUNNING, Status.PAUSED] and _app_running():
+                await asyncio.sleep(8)
+                msg += " DCS Theatre Control applies it right away."
+        else:
+            msg += " " + await self._restart_app(server)
+        notes = _log_lines_since(log, offset, (name, '[Charts]', '[Karten]'))
+        notes = [n for n in notes if 'übernommen' not in n]
+        if notes:
+            msg += "\nDCS Theatre Control says:\n```\n" + "\n".join(notes[-10:])[:1200] + "\n```"
+        return msg
+
+    @dcsatc.command(name="download", description="Get the server's charts.jsonc or frequencies.jsonc to edit it")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.choices(file=[app_commands.Choice(name=n, value=n) for n in UPLOADS])
+    async def download_cmd(self, interaction: discord.Interaction,
+                           server: app_commands.Transform[Server, utils.ServerTransformer],
+                           file: app_commands.Choice[str]):
+        ephemeral = utils.get_ephemeral(interaction)
+        app = self.app_dir()
+        path = os.path.join(app, file.value) if app else None
+        if not path or not os.path.exists(path):
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(f"There is no {file.value} on the server yet.", ephemeral=ephemeral)
+            return
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(
+            f"{file.value} from {server.name}. Edit it and drop it back into this channel to use it.",
+            file=discord.File(path, filename=file.value), ephemeral=ephemeral)
+
+
 class _Quiet:
     """Ignore a process that is gone or not ours to stop."""
     def __enter__(self):
@@ -1033,6 +1203,7 @@ class _Quiet:
 
     def __exit__(self, exc_type, exc, tb):
         return exc_type is not None and issubclass(exc_type, (psutil.Error, TimeoutError))
+
 
 
 async def setup(bot: DCSServerBot):

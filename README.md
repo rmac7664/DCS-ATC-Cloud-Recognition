@@ -11,6 +11,7 @@ Discord commands for DCS-ATC on a DCSServerBot server (role DCS Admin):
 | `/dcsatc uninstall` | Runs DCS-ATC's uninstaller silently |
 | `/dcsatc config [setting]` | Shows DCS-ATC's config.jsonc (API keys masked), or one setting with an English explanation, its allowed values and its default if config.jsonc doesn't list it |
 | `/dcsatc set setting value [restart]` | Changes one setting in config.jsonc, comments kept, backup `config.jsonc.dcssb-bak`; restarts DCS-ATC so it uses it. Knows all 89 settings of 0.94, adds one the file doesn't list yet (e.g. `SynthWorkers`, `LlmFallback`), and checks type, range and allowed values. API keys can't be set from Discord. |
+| `/dcsatc download file` | Posts the server's `charts.jsonc` or `frequencies.jsonc` so you can edit it. |
 | `/dcsatc restart` | Restarts DCS-ATC in the running mission |
 
 **SkyEye** (DCSServerBot's own SkyEye extension, set up in nodes.yaml):
@@ -29,3 +30,19 @@ Discord commands for DCS-ATC on a DCSServerBot server (role DCS Admin):
 install, update and uninstall and put back afterwards.
 
 Install (on the server, as the user that runs the bot): `irm https://raw.githubusercontent.com/rmac7664/DCS-ATC-Cloud-Recognition/dcsserverbot/install.ps1 | iex`, then `/node restart`. By hand: copy `plugins\dcsatc` into DCSServerBot's `plugins` folder and add `dcsatc` to `opt_plugins` in `config\main.yaml`.
+
+### Dropping charts.jsonc or frequencies.jsonc into Discord
+
+Drop `charts.jsonc` or `frequencies.jsonc` (also `.json`, or a browser copy like `charts (1).jsonc`) into the server's
+admin channel, as someone with the DCS Admin role, and the bot puts it into DCS Theatre Control:
+
+- It checks the file first: it has to parse, and every airfield in charts.jsonc has to be a `{ ... }` entry. A broken
+  file changes nothing and the reply says where the error is.
+- It keeps the old file next to it as `charts.jsonc.<date-time>.dcssb-bak`.
+- It replies with what changed (new, changed and removed airfields) and with what DCS Theatre Control logs about the
+  file after loading it.
+- charts.jsonc: DCS Theatre Control restarts so it uses the new charts. frequencies.jsonc: it applies them by itself.
+- A file that would remove more than 3 airfields or entries is refused, so a file with only one airfield in it doesn't
+  wipe the rest. Put the word `replace` in the message to do it anyway.
+
+config.jsonc is not taken this way (it holds API keys and PC-only settings): use `/dcsatc set`.
