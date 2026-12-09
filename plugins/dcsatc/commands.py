@@ -238,6 +238,30 @@ def _log_lines_since(path: str, offset: int, words: tuple[str, ...]) -> list[str
     return [line.strip() for line in text.splitlines() if any(w in line for w in words)]
 
 
+# DCS Theatre Control's modules (Program.Modules, 0.95): id -> label. modules.txt next to the exe lists the ones that
+# are on ("atc,awacs,...,m2,m3,m4,m5"), the mission script reads the same list from
+# Scripts\\DcsTheatreControl\\DcsTheatreControlModules.txt for the F10 menu. No file = everything on.
+MODULES = {
+    'atc': "Air traffic control", 'range': "Range", 'awacs': "AWACS", 'tanker': "Tanker", 'carrier': "Carrier",
+    'ai': "AI radio", 'crew': "Ground crew", 'jtac': "JTAC / FAC(A)", 'center': "Center (en-route control)",
+    'gci': "GCI / ground radar", 'csar': "CSAR (rescue)", 'checkride': "Checkride / instructor",
+    'wingman': "Wingman voice orders", 'mission': "Mission scripts", 'ocs': "Tasking (OCS)",
+}
+MODULE_MARKERS = ('m2', 'm3', 'm4', 'm5')     # written by the installer and the settings window, see LoadModules
+
+
+def _modules_on(text: str | None) -> set[str]:
+    """Modules that are on for the content of modules.txt (None = file missing = all on), as DCS Theatre Control reads it."""
+    if text is None:
+        return set(MODULES)
+    mods = {m for m in text.lower().replace('\r', ' ').replace('\n', ' ').replace(',', ' ').split()}
+    if 'm4' not in mods:
+        mods |= {'gci', 'csar', 'checkride', 'wingman', 'mission'}
+    if 'm5' not in mods:
+        mods.add('ocs')
+    return mods & set(MODULES)
+
+
 class DCSATC(Plugin[DCSATCEventListener]):
     """/dcsatc for DCS Theatre Control, /skyeye for DCSServerBot's SkyEye extension."""
 
@@ -1070,6 +1094,75 @@ class DCSATC(Plugin[DCSATCEventListener]):
         await self._skyeye(interaction, server, "Checking for a SkyEye update ...", job)
 
 
+
+
+    # ---- modules ------------------------------------------------------------------------------------------------------
+
+    def _module_files(self, server: Server) -> tuple[str, str]:
+        app = self.app_dir()
+        if not app:
+            raise ValueError("DCS Theatre Control is not installed.")
+        return (os.path.join(app, 'modules.txt'),
+                os.path.join(server.instance.home, 'Scripts', 'DcsTheatreControl', 'DcsTheatreControlModules.txt'))
+
+    def _read_modules(self, server: Server) -> set[str]:
+        app_file, _ = self._module_files(server)
+        if not os.path.exists(app_file):
+            return set(MODULES)
+        with open(app_file, encoding='utf-8-sig') as f:
+            return _modules_on(f.read())
+
+    @dcsatc.command(name="modules", description="Which DCS Theatre Control modules are on")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    async def modules_cmd(self, interaction: discord.Interaction,
+                          server: app_commands.Transform[Server, utils.ServerTransformer]):
+        ephemeral = utils.get_ephemeral(interaction)
+        try:
+            on = self._read_modules(server)
+        except Exception as ex:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(str(ex), ephemeral=ephemeral)
+            return
+        lines = [f"{'🟢' if m in on else '⚪'} `{m}` {label}" for m, label in MODULES.items()]
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(
+            f"**DCS Theatre Control modules on {server.name}** ({len(on)} of {len(MODULES)} on)\n" + "\n".join(lines) +
+            "\nChange one with /dcsatc module.", ephemeral=ephemeral)
+
+    @dcsatc.command(name="module", description="Switch a DCS Theatre Control module on or off (it restarts to load it)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.choices(module=[app_commands.Choice(name=f"{m} ({label})", value=m) for m, label in MODULES.items()])
+    @app_commands.describe(on="true = on, false = off",
+                           restart="Restart DCS Theatre Control now so it uses the change (default yes)")
+    async def module_cmd(self, interaction: discord.Interaction,
+                         server: app_commands.Transform[Server, utils.ServerTransformer],
+                         module: app_commands.Choice[str], on: bool, restart: bool = True):
+        name = module.value
+
+        async def job(status) -> str:
+            app_file, mission_file = self._module_files(server)
+            current = self._read_modules(server)
+            if (name in current) == on:
+                return f"{name} ({MODULES[name]}) is already {'on' if on else 'off'}."
+            new = (current | {name}) if on else (current - {name})
+            text = ",".join([m for m in MODULES if m in new] + list(MODULE_MARKERS))
+            if os.path.exists(app_file):
+                shutil.copy2(app_file, app_file + '.dcssb-bak')
+            with open(app_file, 'w', encoding='utf-8') as f:
+                f.write(text)
+            f10 = ""
+            if os.path.isdir(os.path.dirname(mission_file)):
+                with open(mission_file, 'w', encoding='utf-8') as f:
+                    f.write(text)
+                f10 = " The F10 menu changes with the next mission load."
+            msg = f"{name} ({MODULES[name]}) is now {'on' if on else 'off'}.{f10}"
+            if not restart:
+                return msg + " DCS Theatre Control uses it after its next start (/dcsatc restart)."
+            return msg + " " + await self._restart_app(server)
+
+        await self._work(interaction, f"Switching {name} {'on' if on else 'off'} ...", job)
 
     # ---- files dropped into Discord -----------------------------------------------------------------------------------
 
