@@ -1,4 +1,5 @@
 """DCS Theatre Control (formerly DCS-ATC) for DCSServerBot: status, on/off, install, update and uninstall from Discord.
+Also /skyeye, /realweather and /missionscripting (see and change what DCS's MissionScripting.lua sanitizes).
 
 DCS Theatre Control (https://github.com/Iceman1991/DCS-ATC-Release) is installed by its own Inno setup. On a dedicated
 server the DCS hook in Saved Games starts DcsTheatreControl.exe --auto with every mission, unless
@@ -256,6 +257,78 @@ def _diff(old: dict, new: dict) -> tuple[list[str], list[str], list[str]]:
 
 def _names(items: list[str], limit: int = 8) -> str:
     return ', '.join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
+
+# ---- MissionScripting.lua ----------------------------------------------------------------------------------------------
+# DCS's Scripts\MissionScripting.lua locks the mission scripting environment down ("sanitizes" it). Each part can be
+# opened ("desanitized", the line commented out) or locked again. Stock DCS has, inside one do ... end block:
+#   sanitizeModule('os')  sanitizeModule('io')  sanitizeModule('lfs')  _G['require'] = nil  _G['loadlib'] = nil
+#   _G['package'] = nil
+# DCSServerBot opens io, lfs, require and package itself; DCS Retribution also needs os.
+SANITIZE_PARTS = {
+    'os': ("os library (time, date, environment)", [r"sanitizeModule\(\s*['\"]os['\"]\s*\)"]),
+    'io': ("io library (read and write files)", [r"sanitizeModule\(\s*['\"]io['\"]\s*\)"]),
+    'lfs': ("lfs library (folders, file times)", [r"sanitizeModule\(\s*['\"]lfs['\"]\s*\)"]),
+    'require': ("require and package (load Lua modules)",
+                [r"_G\s*\[\s*['\"]require['\"]\s*\]\s*=\s*nil", r"_G\s*\[\s*['\"]package['\"]\s*\]\s*=\s*nil",
+                 r"^\s*require\s*=\s*nil"]),
+    'loadlib': ("loadlib (load DLLs)", [r"_G\s*\[\s*['\"]loadlib['\"]\s*\]\s*=\s*nil"]),
+}
+# DCSServerBot itself needs these open and opens them again whenever it starts DCS (core/utils/dcs.py desanitize).
+BOT_NEEDS = ('io', 'lfs', 'require')
+
+
+def _ms_parts(text: str) -> dict[str, str]:
+    """Each part: 'locked' (an active line), 'open' (only commented lines) or 'missing' (no line at all)."""
+    import re
+    state = {}
+    for part, (_, pats) in SANITIZE_PARTS.items():
+        active = commented = False
+        for line in text.splitlines():
+            body = line.strip()
+            is_comment = body.startswith('--')
+            body = body.lstrip('-').strip() if is_comment else body
+            if any(re.search(p, body) for p in pats):
+                if is_comment:
+                    commented = True
+                else:
+                    active = True
+        state[part] = 'locked' if active else 'open' if commented else 'missing'
+    return state
+
+
+def _ms_switch(text: str, part: str, lock: bool) -> tuple[str, int]:
+    """Comment out (open) or uncomment (lock) the lines of one part. Returns the new text and how many lines changed."""
+    import re
+    pats = SANITIZE_PARTS[part][1]
+    lines = text.splitlines(keepends=True)
+    changed = 0
+    for i, line in enumerate(lines):
+        m = re.match(r'^(\s*)(--+\s*)?(.*?)(\r?\n)?$', line, re.S)
+        indent, dashes, body, nl = m.group(1), m.group(2), m.group(3), m.group(4) or ''
+        if not any(re.search(p, body) for p in pats):
+            continue
+        if lock and dashes:
+            lines[i] = f"{indent}{body}{nl}"
+            changed += 1
+        elif not lock and not dashes:
+            lines[i] = f"{indent}--{body}{nl}"
+            changed += 1
+    return ''.join(lines), changed
+
+
+def _ms_extra(text: str) -> list[str]:
+    """Active lines that aren't stock DCS: dofile/loadfile/require lines other tools added (Theatre Control, LotAtc, ...)."""
+    import re
+    out = []
+    for line in text.splitlines():
+        body = line.strip()
+        if body.startswith('--'):
+            continue
+        if re.search(r'\b(dofile|loadfile|require)\s*\(|\bpcall\s*\(\s*dofile', body) and 'sanitizeModule' not in body \
+                and 'ScriptingSystem.lua' not in body:
+            out.append(body[:140])
+    return out
+
 
 
 def _log_lines_since(path: str, offset: int, words: tuple[str, ...]) -> list[str]:
@@ -1127,6 +1200,121 @@ class DCSATC(Plugin[DCSATCEventListener]):
         await self._skyeye(interaction, server, "Checking for a SkyEye update ...", job)
 
 
+
+
+    # ---- MissionScripting.lua ---------------------------------------------------------------------------------------
+
+    missionscripting = Group(name="missionscripting",
+                             description="See and change what DCS's MissionScripting.lua locks (sanitizes)")
+
+    @staticmethod
+    def _ms_file(server: Server) -> str:
+        return os.path.join(server.node.installation, 'Scripts', 'MissionScripting.lua')
+
+    @missionscripting.command(name="status", description="Which parts of MissionScripting.lua are locked (sanitized)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    async def ms_status(self, interaction: discord.Interaction,
+                        server: app_commands.Transform[Server, utils.ServerTransformer]):
+        ephemeral = utils.get_ephemeral(interaction)
+        path = self._ms_file(server)
+        try:
+            with open(path, encoding='utf-8-sig') as f:
+                text = f.read()
+        except OSError as ex:
+            # noinspection PyUnresolvedReferences
+            await interaction.response.send_message(f"Can't read {path}: {ex}", ephemeral=ephemeral)
+            return
+        state = _ms_parts(text)
+        icon = {'locked': '🔒 locked (sanitized)', 'open': '🔓 open (desanitized)', 'missing': '➖ no line'}
+        lines = [f"`{p}` {icon[state[p]]}: {SANITIZE_PARTS[p][0]}" for p in SANITIZE_PARTS]
+        extra = _ms_extra(text)
+        msg = f"**MissionScripting.lua on {server.name}**\n" + "\n".join(lines)
+        if extra:
+            msg += "\nAdded by other tools:\n" + "\n".join(f"`{e}`" for e in extra[:8])
+        bot_locked = [p for p in BOT_NEEDS if state[p] == 'locked']
+        if bot_locked:
+            msg += (f"\n⚠️ DCSServerBot needs {', '.join(bot_locked)} open, it opens them again the next time it "
+                    f"starts DCS.")
+        msg += "\nChange one with /missionscripting desanitize or /missionscripting sanitize."
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(msg, ephemeral=ephemeral)
+
+    async def _ms_change(self, interaction: discord.Interaction, server: Server, part: str, lock: bool):
+        ephemeral = utils.get_ephemeral(interaction)
+        path = self._ms_file(server)
+        parts = list(SANITIZE_PARTS) if part == 'all' else [part]
+        async with self.busy:
+            try:
+                with open(path, 'rb') as f:
+                    raw = f.read()
+                bom = raw.startswith(b'\xef\xbb\xbf')
+                text = raw.decode('utf-8-sig')
+                new, changed, missing = text, [], []
+                for p in parts:
+                    if _ms_parts(new)[p] == 'missing':
+                        missing.append(p)
+                        continue
+                    new, n = _ms_switch(new, p, lock)
+                    if n:
+                        changed.append(p)
+                if not changed:
+                    word = "locked" if lock else "open"
+                    note = f" (no line for {', '.join(missing)} in the file)" if missing else ""
+                    # noinspection PyUnresolvedReferences
+                    await interaction.response.send_message(
+                        f"Nothing to change, {', '.join(p for p in parts if p not in missing) or part} "
+                        f"{'is' if len(parts) == 1 else 'are'} already {word}{note}.", ephemeral=ephemeral)
+                    return
+                import stat
+                from contextlib import suppress
+                with suppress(OSError):
+                    os.chmod(path, stat.S_IWUSR | stat.S_IRUSR)
+                backup = f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.dcssb-bak"
+                shutil.copyfile(path, backup)
+                with open(path, 'wb') as f:
+                    f.write((b'\xef\xbb\xbf' if bom else b'') + new.encode('utf-8'))
+            except OSError as ex:
+                # noinspection PyUnresolvedReferences
+                await interaction.response.send_message(
+                    f"Couldn't change {path}: {ex}. DCSServerBot needs write access to the DCS install's Scripts "
+                    f"folder.", ephemeral=ephemeral)
+                return
+        verb = "Locked (sanitized)" if lock else "Opened (desanitized)"
+        msg = (f"{verb} {', '.join(changed)} in MissionScripting.lua on {server.name}. Old file kept as "
+               f"{os.path.basename(backup)}. It takes effect when the next mission loads (/mission restart).")
+        if lock and any(p in BOT_NEEDS for p in changed):
+            msg += (f"\n⚠️ DCSServerBot needs {', '.join(p for p in changed if p in BOT_NEEDS)} open for its own "
+                    f"scripts and opens them again the next time it starts DCS.")
+        if not lock and ('os' in changed or 'require' in changed):
+            msg += "\nMissions can now use what you opened, so only run missions you trust."
+        # noinspection PyUnresolvedReferences
+        await interaction.response.send_message(msg, ephemeral=ephemeral)
+
+    _MS_CHOICES = [app_commands.Choice(name=f"{p}: {d}", value=p) for p, (d, _) in SANITIZE_PARTS.items()] + \
+                  [app_commands.Choice(name="all of them", value="all")]
+
+    @missionscripting.command(name="desanitize",
+                              description="Open part of MissionScripting.lua for missions (comments the line out)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.choices(part=_MS_CHOICES)
+    @app_commands.describe(part="What to open, e.g. os for DCS Retribution")
+    async def ms_desanitize(self, interaction: discord.Interaction,
+                            server: app_commands.Transform[Server, utils.ServerTransformer],
+                            part: app_commands.Choice[str]):
+        await self._ms_change(interaction, server, part.value, lock=False)
+
+    @missionscripting.command(name="sanitize",
+                              description="Lock part of MissionScripting.lua again (puts the line back)")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.choices(part=_MS_CHOICES)
+    @app_commands.describe(part="What to lock again")
+    async def ms_sanitize(self, interaction: discord.Interaction,
+                          server: app_commands.Transform[Server, utils.ServerTransformer],
+                          part: app_commands.Choice[str]):
+        await self._ms_change(interaction, server, part.value, lock=True)
 
 
     # ---- modules ------------------------------------------------------------------------------------------------------
