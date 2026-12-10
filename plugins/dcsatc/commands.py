@@ -44,7 +44,7 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6B7E2C1A-
 APP_KEYS = (r"Software\DCS Theatre Control", r"Software\DCS Theatre Control")
 EXES = ("DcsTheatreControl.exe", "DcsAtc.exe")   # an install updated from DCS-ATC has both (same program)
 # Your own files in the app folder: kept over every install, update and uninstall (charts\ stays the release's).
-KEEP = ["config.jsonc", "charts.jsonc", "frequencies.jsonc", "modules.txt"]
+KEEP = ["config.jsonc", "charts.jsonc", "frequencies.jsonc", "flightplans.jsonc", "modules.txt"]
 SETUP_TIMEOUT = 20 * 60
 
 
@@ -200,7 +200,40 @@ async def time_autocomplete(interaction: discord.Interaction, current: str) -> l
 UPLOADS = {
     'charts.jsonc': (("airfield", "airfields"), False),   # read when DCS Theatre Control starts / the mission loads
     'frequencies.jsonc': (("entry", "entries"), True),    # DCS Theatre Control applies it a few seconds after it changes
+    'flightplans.jsonc': (("flight plan", "flight plans"), None),   # read again at the next clearance request (0.96)
 }
+FLIGHTPLAN_KEYS = ('callsigns', 'flightplans')
+
+
+def _entries(name: str, data: dict) -> dict:
+    """The entries of a dropped file that the diff and the removal check count: airfields, or the flight plans."""
+    if name == 'flightplans.jsonc':
+        plans = next((v for k, v in data.items() if k.lower() == 'flightplans'), {})
+        return plans if isinstance(plans, dict) else {}
+    return data
+
+
+def _check_flightplans(data: dict) -> str | None:
+    """What DCS Theatre Control would ignore in a flightplans.jsonc (FlightPlans.Load); None = fine."""
+    unknown = [k for k in data if k.lower() not in FLIGHTPLAN_KEYS]
+    if unknown:
+        return f"unknown key {_names(unknown)} (only callsigns and flightplans)"
+    plans = _entries('flightplans.jsonc', data)
+    if not plans:
+        return "no \"flightplans\": { ... } with at least one flight plan"
+    for k, v in plans.items():
+        if not isinstance(v, dict) or not str(v.get('route', '')).strip():
+            return f"flight plan \"{k}\" has no \"route\""
+        if str(v.get('rules', '')).upper() not in ('', 'IFR', 'VFR'):
+            return f"flight plan \"{k}\": rules must be IFR or VFR"
+    cs = next((v for k, v in data.items() if k.lower() == 'callsigns'), {})
+    if not isinstance(cs, dict):
+        return "\"callsigns\" must be { \"CALLSIGN\": \"PLAN NAME\", ... }"
+    names = {n.lower() for n in plans}
+    missing = [f"{k} -> {v}" for k, v in cs.items() if not isinstance(v, str) or v.lower() not in names]
+    if missing:
+        return f"callsigns point at flight plans that aren't in the file: {_names(missing)}"
+    return None
 
 
 def _upload_name(filename: str) -> str | None:
@@ -719,7 +752,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
             if release['tag_name'].lstrip('v') == installed:
                 return f"DCS Theatre Control {installed} is already installed."
             new = await self._install(server, release, status)
-            return (f"DCS Theatre Control updated from {installed} to {new}. Your config, charts and frequencies were kept. "
+            return (f"DCS Theatre Control updated from {installed} to {new}. Your config, charts, frequencies and flight plans were kept. "
                     f"Restart the server (/server restart) to load the new version.")
         await self._work(interaction, "Checking for a DCS Theatre Control update ...", job)
 
@@ -732,7 +765,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
             if self.installed_version():
                 return f"DCS Theatre Control {self.installed_version()} is already installed. Use /dcsatc update."
             new = await self._install(server, await self.latest_release(version), status)
-            kept = " Your saved config, charts and frequencies were put back." \
+            kept = " Your saved config, charts, frequencies and flight plans were put back." \
                 if os.path.isdir(self.backup_dir()) else ""
             return f"DCS Theatre Control {new} installed.{kept} Restart the server (/server restart) to start it with missions."
         await self._work(interaction, "Installing DCS Theatre Control ...", job)
@@ -1218,6 +1251,8 @@ class DCSATC(Plugin[DCSATCEventListener]):
             bad = [k for k, v in new.items() if not isinstance(v, dict)]
             if bad:
                 return f"charts.jsonc: every airfield must be a {{ ... }} entry, these aren't: {_names(bad)}. Nothing changed."
+        if name == 'flightplans.jsonc' and (problem := _check_flightplans(new)):
+            return f"flightplans.jsonc: {problem}. Nothing changed."
         path = os.path.join(app, name)
         old = {}
         if os.path.exists(path):
@@ -1226,7 +1261,9 @@ class DCSATC(Plugin[DCSATCEventListener]):
                     old = jsonc.loads(f.read())
             except Exception:
                 old = {}
-        added, removed, changed = _diff(old if isinstance(old, dict) else {}, new)
+        old = _entries(name, old if isinstance(old, dict) else {})
+        new_entries = _entries(name, new)
+        added, removed, changed = _diff(old, new_entries)
         if len(removed) > 3 and not force:
             return (f"{attachment.filename} would remove {len(removed)} of the {len(old)} {what[1]} on the server "
                     f"({_names(removed)}). Nothing changed. If that's what you want, drop it again with the word "
@@ -1250,14 +1287,16 @@ class DCSATC(Plugin[DCSATCEventListener]):
             f.write(raw)
         os.replace(tmp, path)
 
-        parts = [f"**{name}** replaced: {len(new)} {what[0] if len(new) == 1 else what[1]}"]
+        parts = [f"**{name}** replaced: {len(new_entries)} {what[0] if len(new_entries) == 1 else what[1]}"]
         for label, items in (("new", added), ("changed", changed), ("removed", removed)):
             if items:
                 parts.append(f"{label}: {_names(items)}")
         msg = parts[0] + (" (" + "; ".join(parts[1:]) + ")" if len(parts) > 1 else ", no entry changed (comments or layout only)") + "."
         if os.path.exists(os.path.join(app, backup)):
             msg += f" Old file kept as `{backup}`."
-        if live:
+        if live is None:
+            msg += " DCS Theatre Control reads it again at the next clearance request, no restart needed."
+        elif live:
             if server.status in [Status.RUNNING, Status.PAUSED] and _app_running():
                 await asyncio.sleep(8)
                 msg += " DCS Theatre Control applies it right away."
@@ -1339,7 +1378,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
             except OSError:
                 pass
 
-    @dcsatc.command(name="download", description="Get the server's charts.jsonc or frequencies.jsonc to edit it")
+    @dcsatc.command(name="download", description="Get the server's charts.jsonc, frequencies.jsonc or flightplans.jsonc to edit it")
     @app_commands.guild_only()
     @utils.app_has_role('DCS Admin')
     @app_commands.choices(file=[app_commands.Choice(name=n, value=n) for n in UPLOADS])
