@@ -1,6 +1,7 @@
+import asyncio
 import re
 
-from core import EventListener, chat_command, Server, Player, Status
+from core import EventListener, chat_command, event, Server, Player, Status
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -8,6 +9,17 @@ if TYPE_CHECKING:
 
 
 class DCSATCEventListener(EventListener["DCSATC"]):
+
+    # registerDCSServer: the bot was restarted while a mission runs
+    @event(name="registerDCSServer")
+    async def registerDCSServer(self, server: Server, data: dict) -> None:
+        if data.get('current_map'):
+            asyncio.create_task(self.plugin.skyeye_map_loaded(server, data['current_map']))
+
+    @event(name="onMissionLoadEnd")
+    async def onMissionLoadEnd(self, server: Server, data: dict) -> None:
+        theatre = data.get('current_map') or getattr(server.current_mission, 'map', None)
+        asyncio.create_task(self.plugin.skyeye_map_loaded(server, theatre))
 
     @chat_command(name="realweather", help="real weather from an airport", roles=['DCS Admin'],
                   usage="<icao|airport> [real|HH:MM]")

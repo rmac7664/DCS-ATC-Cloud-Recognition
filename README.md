@@ -25,6 +25,7 @@ Discord commands for DCS-ATC on a DCSServerBot server (role DCS Admin):
 | `/skyeye restart` | Restarts SkyEye only, DCS keeps running; also stops a SkyEye the bot isn't managing |
 | `/skyeye on` / `off` | Same as `/extension enable` / `disable SkyEye`: starts or stops it now and keeps that setting |
 | `/skyeye callsign` | Changes SkyEye's callsign (saved in nodes.yaml) and restarts SkyEye if it's running |
+| `/skyeye frequency` | SkyEye's frequency for each map (saved in config/skyeye_frequencies.json). When a mission loads on a map with another frequency, SkyEye is switched to it and restarted, and the admin channel gets a note |
 | `/skyeye update` | Downloads the newest SkyEye and restarts it if it was running |
 
 **Weather:** `/realweather airport [time] [coalition] [wind clouds fog dust temperature pressure] [use_orig]` replaces DCSServerBot's own /realweather (remove `realweather` from opt_plugins): every part on by default, date never changed, time = mission / real / HH:MM; asks Yes / Later / No when people fly (Later = reload when empty); honours `mission_rewrite: false`. In game: `-realweather <icao|airport> [real|HH:MM]` (DCS Admin).

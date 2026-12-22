@@ -47,6 +47,12 @@ EXES = ("DcsTheatreControl.exe", "DcsAtc.exe")   # an install updated from DCS-A
 # Your own files in the app folder: kept over every install, update and uninstall (charts\ stays the release's).
 KEEP = ["config.jsonc", "charts.jsonc", "frequencies.jsonc", "flightplans.jsonc", "modules.txt"]
 SETUP_TIMEOUT = 20 * 60
+# DCS theatre name -> name in the /skyeye frequency list
+SKYEYE_MAPS = {"default": "All other maps (default)", "Afghanistan": "Afghanistan", "Caucasus": "Caucasus",
+               "Falklands": "South Atlantic", "GermanyCW": "Cold War Germany", "Iraq": "Iraq", "Kola": "Kola",
+               "MarianaIslands": "Marianas", "MarianaIslandsWWII": "Marianas WWII", "Nevada": "Nevada",
+               "Normandy": "Normandy", "PersianGulf": "Persian Gulf", "SinaiMap": "Sinai", "Syria": "Syria",
+               "TheChannel": "The Channel"}
 
 
 def _reg(key: str, name: str) -> str | None:
@@ -1155,6 +1161,124 @@ class DCSATC(Plugin[DCSATCEventListener]):
             result = await self._skyeye_start(server, status, reload=True)
             return f"SkyEye's callsign is now {name}" + (f" (was {old})" if old else "") + ". " + result
         await self._skyeye(interaction, server, "Changing SkyEye's callsign ...", job)
+
+    # One frequency per map: skyeye_frequencies.json next to nodes.yaml, {"default": "269.0AM", "MarianaIslands": "281.4AM"}
+    # (not in nodes.yaml: the extension copies every key from there into SkyEye.yaml).
+    # shortcut: one list for the whole node, split it by instance when a second DCS server runs SkyEye.
+
+    @staticmethod
+    def _skyeye_freq(mhz: float) -> str:
+        """281.4 -> "281.4AM", the way SkyEye writes frequencies."""
+        text = f"{mhz:.3f}".rstrip('0')
+        return (text + '0' if text.endswith('.') else text) + 'AM'
+
+    @staticmethod
+    def _skyeye_freqs_file(server: Server) -> str:
+        return os.path.join(server.node.config_dir, 'skyeye_frequencies.json')
+
+    def _skyeye_freqs(self, server: Server) -> dict:
+        file = self._skyeye_freqs_file(server)
+        if os.path.exists(file):
+            with open(file, encoding='utf-8') as f:
+                return json.load(f)
+        # first use: what SkyEye is set to now is the default, every map not listed stays on it
+        return {"default": self._skyeye_now(server) or "251.0AM", "MarianaIslands": "281.4AM"}
+
+    def _skyeye_save_freqs(self, server: Server, freqs: dict) -> None:
+        file = self._skyeye_freqs_file(server)
+        with open(file + '.tmp', 'w', encoding='utf-8') as f:
+            json.dump(freqs, f, indent=2)
+        os.replace(file + '.tmp', file)
+
+    @staticmethod
+    def _skyeye_now(server: Server) -> str | None:
+        ext = server.extensions.get('SkyEye')
+        cfg = next(iter(getattr(ext, 'configs', [])), None) or \
+            (server.instance.locals.get('extensions') or {}).get('SkyEye') or {}
+        now = cfg.get('srs-frequencies')
+        return ",".join(map(str, now)) if isinstance(now, list) else now
+
+    async def _skyeye_apply(self, server: Server, theatre: str) -> str | None:
+        """Put SkyEye on the frequency of this map. None = it already is. Call with self.busy held."""
+        freqs = self._skyeye_freqs(server)
+        if not os.path.exists(self._skyeye_freqs_file(server)):
+            self._skyeye_save_freqs(server, freqs)
+        want, now = freqs.get(theatre, freqs['default']), self._skyeye_now(server)
+        if "".join((now or "").split()).upper() == "".join(want.split()).upper():
+            return None
+        ext = server.extensions.get('SkyEye')
+        enabled = ((server.instance.locals.get('extensions') or {}).get('SkyEye') or {}).get('enabled', True)
+        if ext and enabled:
+            # at server start the extension is still starting SkyEye (it waits for SRS): replacing it then would leave two
+            for _ in range(60):
+                if ext.is_running():
+                    break
+                await asyncio.sleep(1)
+        await server.config_extension('SkyEye', {"Instance": {"srs-frequencies": want}})
+        if not (ext and enabled):
+            return f"SkyEye is off. It will use {want} for {theatre} when it is switched on."
+
+        async def quiet(_text: str):
+            pass
+        result = await self._skyeye_start(server, quiet, reload=True)
+        new = server.extensions.get('SkyEye')
+        if new and self._skyeye_now(server) != want:
+            return f"SkyEye did not take {want} for {theatre}: its own settings in nodes.yaml or SkyEye.yaml win. {result}"
+        return f"SkyEye is on {want} for {theatre} (was {now}). {result}"
+
+    async def skyeye_map_loaded(self, server: Server, theatre: str | None) -> None:
+        """Listener: a mission has loaded, or the bot found a running server."""
+        if not theatre or not self._skyeye_configured(server):
+            return
+        try:
+            async with self.busy:
+                text = await self._skyeye_apply(server, theatre)
+        except Exception as ex:
+            self.log.exception("SkyEye frequency")
+            text = f"SkyEye's frequency for {theatre} could not be set: {ex}"
+        if text:
+            self.log.info(f"  => {text}")
+            channel = self.bot.get_admin_channel(server)
+            if channel:
+                await channel.send(text)
+
+    async def _skyeye_map_choices(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        return [app_commands.Choice(name=label, value=value) for value, label in SKYEYE_MAPS.items()
+                if current.casefold() in label.casefold()][:25]
+
+    @skyeye.command(name="frequency", description="SkyEye's frequency for each map: show the list, or set one")
+    @app_commands.guild_only()
+    @utils.app_has_role('DCS Admin')
+    @app_commands.rename(theatre="map")
+    @app_commands.describe(theatre="Map to change (leave empty to show the list)",
+                           mhz="UHF frequency, e.g. 281.4. 0 puts the map back on the default")
+    @app_commands.autocomplete(theatre=_skyeye_map_choices)
+    async def skyeye_frequency(self, interaction: discord.Interaction,
+                               server: app_commands.Transform[Server, utils.ServerTransformer],
+                               theatre: str | None = None, mhz: float | None = None):
+        async def job(status) -> str:
+            freqs = self._skyeye_freqs(server)
+            lines = []
+            if mhz is not None:
+                if theatre not in SKYEYE_MAPS:
+                    return "Pick a map from the list."
+                if mhz == 0 and theatre != 'default':
+                    freqs.pop(theatre, None)
+                elif not 225 <= mhz <= 399.975 or abs(mhz * 40 - round(mhz * 40)) > 1e-6:
+                    return "Use a UHF frequency from 225 to 399.975 in steps of 0.025, so the F-4 can tune it."
+                else:
+                    freqs[theatre] = self._skyeye_freq(mhz)
+                self._skyeye_save_freqs(server, freqs)
+                lines.append("Saved.")
+                loaded = getattr(server.current_mission, 'map', None)
+                if loaded and server.status in [Status.RUNNING, Status.PAUSED]:
+                    await status("Saved, checking SkyEye ...")
+                    if text := await self._skyeye_apply(server, loaded):
+                        lines.append(text)
+            lines.append(f"**SkyEye frequencies** (now: {self._skyeye_now(server) or 'unknown'})")
+            lines += [f"{SKYEYE_MAPS.get(k, k)}: {v}" for k, v in freqs.items()]
+            return "\n".join(lines)
+        await self._skyeye(interaction, server, "Checking SkyEye's frequencies ...", job)
 
     @skyeye.command(name="off", description="Stop SkyEye and keep it off (files stay installed)")
     @app_commands.guild_only()
