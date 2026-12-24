@@ -1162,15 +1162,15 @@ class DCSATC(Plugin[DCSATCEventListener]):
             return f"SkyEye's callsign is now {name}" + (f" (was {old})" if old else "") + ". " + result
         await self._skyeye(interaction, server, "Changing SkyEye's callsign ...", job)
 
-    # One frequency per map: skyeye_frequencies.json next to nodes.yaml, {"default": "269.0AM", "MarianaIslands": "281.4AM"}
+    # One frequency per map: skyeye_frequencies.json next to nodes.yaml, {"default": "269.0AM,133.0AM", "MarianaIslands": "281.4AM,133.0AM"}
     # (not in nodes.yaml: the extension copies every key from there into SkyEye.yaml).
     # shortcut: one list for the whole node, split it by instance when a second DCS server runs SkyEye.
 
     @staticmethod
-    def _skyeye_freq(mhz: float) -> str:
-        """281.4 -> "281.4AM", the way SkyEye writes frequencies."""
+    def _skyeye_freq(mhz: float, default: str) -> str:
+        """281.4 -> "281.4AM" (as SkyEye writes it), then the default's other frequencies (VHF, FM): only the UHF moves."""
         text = f"{mhz:.3f}".rstrip('0')
-        return (text + '0' if text.endswith('.') else text) + 'AM'
+        return ",".join([(text + '0' if text.endswith('.') else text) + 'AM', *default.split(',')[1:]])
 
     @staticmethod
     def _skyeye_freqs_file(server: Server) -> str:
@@ -1182,7 +1182,8 @@ class DCSATC(Plugin[DCSATCEventListener]):
             with open(file, encoding='utf-8') as f:
                 return json.load(f)
         # first use: what SkyEye is set to now is the default, every map not listed stays on it
-        return {"default": self._skyeye_now(server) or "251.0AM", "MarianaIslands": "281.4AM"}
+        default = self._skyeye_now(server) or "251.0AM"
+        return {"default": default, "MarianaIslands": self._skyeye_freq(281.4, default)}
 
     def _skyeye_save_freqs(self, server: Server, freqs: dict) -> None:
         file = self._skyeye_freqs_file(server)
@@ -1267,7 +1268,7 @@ class DCSATC(Plugin[DCSATCEventListener]):
                 elif not 225 <= mhz <= 399.975 or abs(mhz * 40 - round(mhz * 40)) > 1e-6:
                     return "Use a UHF frequency from 225 to 399.975 in steps of 0.025, so the F-4 can tune it."
                 else:
-                    freqs[theatre] = self._skyeye_freq(mhz)
+                    freqs[theatre] = self._skyeye_freq(mhz, freqs['default'])
                 self._skyeye_save_freqs(server, freqs)
                 lines.append("Saved.")
                 loaded = getattr(server.current_mission, 'map', None)
